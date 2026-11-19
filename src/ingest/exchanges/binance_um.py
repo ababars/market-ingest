@@ -137,6 +137,22 @@ class BinanceUM(Collector):
             return payload["data"]
         return payload
 
+    def _rotation_key(self, stream: str, payload):
+        """Message identity across the two connections of a rotation. Depth
+        has none: DepthSync skips the updates it has applied by `u`."""
+        if stream == "agg_trade" and isinstance(payload, dict) and "a" in payload:
+            return payload.get("s"), payload["a"]
+        if stream == "force_order" and isinstance(payload, dict):
+            o = payload.get("o") or {}
+            return (o.get("s"), o.get("T"), o.get("S"), o.get("q"), o.get("p"),
+                    o.get("z"), payload.get("E"))
+        if stream == "mark_price":
+            # one array a second, the same on every connection
+            first = payload[0] if isinstance(payload, list) and payload else payload
+            if isinstance(first, dict):
+                return first.get("E"), first.get("s")
+        return None
+
     # -------------------------------------------------------------- handlers
 
     @staticmethod

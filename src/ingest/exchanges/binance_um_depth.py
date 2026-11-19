@@ -188,7 +188,9 @@ class DepthSync:
             self.live_since_mono = mono
         else:
             if last_id <= book_id:
-                return None                 # already applied (redelivery)
+                # already applied: a redelivery, or the second connection of
+                # a rotation replaying what the first one fed (Collector._consume)
+                return None
             if prev_id != book_id:
                 return self.reset(f"sequence break: pu={prev_id}, expected {book_id}")
 

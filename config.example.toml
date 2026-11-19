@@ -68,6 +68,12 @@ rest_weight_per_minute = 1200
 # (Must stay above the first [binance_um.*] header: TOML would otherwise file
 # it under that table, where nothing reads it.)
 reconnect_after_hours = 23
+# The rotation opens a second connection and lets it run alongside the first
+# this long before it takes over, so order books and sequences carry on
+# without a gap. A second connection that fails is tried again this much
+# later. Every exchange section takes these two keys.
+# rotation_overlap_seconds = 10
+# rotation_retry_seconds   = 300
 
 # Reconnect pauses double from 0.5 s up to 60 s, and start over only after a
 # connection that lasted this long: a venue that drops every connection at

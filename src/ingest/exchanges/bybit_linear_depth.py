@@ -48,11 +48,21 @@ class BybitBook:
     def live(self) -> bool:
         return self.state == LIVE
 
-    def on_message(self, msg: dict, mono: float = 0.0) -> str | None:
+    def on_message(self, msg: dict, mono: float = 0.0, replay: bool = False) -> str | None:
         """Feed one orderbook message (snapshot or delta). Returns the reason
-        if it broke the sequence; the book has then been reset."""
+        if it broke the sequence; the book has then been reset.
+
+        replay: the message comes from the second connection of a rotation,
+        buffered while the first one fed this book. `u` is the same on every
+        connection, and a snapshot equals the book at its `u` (checked live,
+        Nov 2026), so what is not past the book's `u` is already in it and is
+        skipped - the second connection's opening snapshot included. Outside
+        a replay a snapshot always replaces the book: Bybit sends one with
+        u = 1 after a restart."""
         d = msg.get("data") or {}
         u = int(d.get("u", 0))
+        if replay and self.state == LIVE and u <= self.book.last_update_id:
+            return None
         if msg.get("type") == "snapshot":
             self.book.load_snapshot(d.get("b", []), d.get("a", []), u,
                                     depth_limit=self.levels)

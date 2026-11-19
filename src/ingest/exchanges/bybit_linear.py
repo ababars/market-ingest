@@ -117,6 +117,21 @@ class BybitLinear(Collector):
             return None
         return payload
 
+    def _rotation_key(self, stream: str, payload):
+        """Message identity across the two connections of a rotation; Bybit
+        sends both the same messages. Tickers and depth have none: the ticker
+        handler skips what is not newer than its state, the book skips the
+        updates it has applied by `u`."""
+        if not isinstance(payload, dict):
+            return None
+        data = payload.get("data")
+        if stream == "agg_trade" and isinstance(data, list):
+            return payload.get("topic"), tuple(t.get("i") for t in data if isinstance(t, dict))
+        if stream == "force_order" and isinstance(data, list):
+            return payload.get("topic"), payload.get("ts"), tuple(
+                (t.get("T"), t.get("S"), t.get("v"), t.get("p")) for t in data if isinstance(t, dict))
+        return None
+
     def _stream(self, stream: str, topic: str, symbols, handle, **kw):
         topics = [f"{topic}.{s}" for s in sorted(symbols)]
         return self._ws_loop(stream, WS, handle, subscribe=subscribe_messages(stream, topics),
@@ -171,12 +186,17 @@ class BybitLinear(Collector):
         sym = d.get("symbol")
         if not sym:
             return
+        ts = float(payload.get("ts") or recv_ms)
+        if self._rotating("mark_price") and ts <= self._ticker_ts.get(sym, float("-inf")):
+            # A rotation's second connection, behind the state the first one
+            # left: its opening snapshot, or a delta already merged. Every
+            # field is an absolute value, so what is newer merges correctly.
+            return
         if payload.get("type") == "snapshot" or sym not in self._tickers:
             self._tickers[sym] = dict(d)
         else:
             self._tickers[sym].update(d)
         state = self._tickers[sym]
-        ts = float(payload.get("ts") or recv_ms)
         self._ticker_ts[sym] = ts
         mark = _f(state.get("markPrice"))
         if mark:
@@ -315,7 +335,7 @@ class BybitLinear(Collector):
         if sync is None:
             return
         mono = time.monotonic()
-        reason = sync.on_message(payload, mono)
+        reason = sync.on_message(payload, mono, replay=self._rotating("depth"))
         if reason:
             self._depth_resync(sync, reason)
             self._resubscribe(sync, mono)

@@ -7,7 +7,8 @@ the same way for every venue lives here, because a difference in it would be a
 difference in the archive:
 
 - ops.connection_events and ops.stream_health rows, and the StatsD gauges;
-- the WebSocket loop: backoff, stall watchdog, rotation before a forced close;
+- the WebSocket loop: backoff, stall watchdog, and a rotation before the venue's
+  forced close that hands over to a second connection without a gap;
 - one REST client (self.rest): a shared request budget and one pause when limited;
 - one market.book_agg row per book per second, and the book quality gauge;
 - the report of focus symbols that do not trade.
@@ -16,6 +17,7 @@ difference in the archive:
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import json
 import logging
 import math
@@ -60,6 +62,32 @@ BAD_MESSAGE_REPORT_S = 60.0
 REPAIR_CALM_S = 300.0
 # The stream whose ids self.seq follows.
 SEQ_STREAM = "agg_trade"
+# What Collector._process can make of a message.
+PROCESS_OUTCOMES = ("control", "duplicate", "new", "unkeyed")
+
+
+class _Rotation:
+    """The second connection of a stream during a rotation.
+
+    It is opened and subscribed while the current one goes on, and what it
+    receives waits in `buffer`, untouched, until the switch. `seen` holds the
+    keys (Collector._rotation_key) of what the current connection handled
+    meanwhile: at the switch the buffer is handled in order, skipping those,
+    so every message is handled once and in the order of its own stream."""
+    __slots__ = ("task", "cm", "ws", "opened", "failed", "buffer", "seen")
+
+    def __init__(self) -> None:
+        self.task: asyncio.Task | None = None
+        self.cm = None               # websockets.connect(), entered
+        self.ws = None
+        self.opened: float | None = None   # monotonic time the handshake finished
+        self.failed: BaseException | None = None
+        self.buffer: list[tuple[str | bytes, float]] = []   # (raw, recv_ms)
+        self.seen: set = set()
+
+    @property
+    def ready(self) -> bool:
+        return self.opened is not None and self.failed is None
 
 
 def backoff_delay(attempt: int, rnd: float) -> float:
@@ -105,6 +133,17 @@ class Collector:
         self.session_id = new_session_id()
         self.stall = cfg.get("stall_seconds", {})
         self.reconnect_after = cfg.get("reconnect_after_hours", 23) * 3600
+        # Rotation: the second connection runs alongside the first this long
+        # before taking over. Two connections of the same stream drift apart
+        # by up to a few seconds (Bybit, Nov 2026: 3.6 s once in 90 s), and
+        # the overlap must cover that. A second connection that fails is
+        # tried again this much later, on the first one meanwhile.
+        self.rotation_overlap_s = float(cfg.get("rotation_overlap_seconds", 10))
+        self.rotation_retry_s = float(cfg.get("rotation_retry_seconds", 300))
+        # Streams whose rotation is catching up: from the replay of the second
+        # connection's buffer until it can no longer lag behind what the first
+        # one handled. Handlers that dedupe by sequence ask _rotating().
+        self._catchup: set[str] = set()
         # A connection that lasted this long counts as a success, and the
         # backoff after it starts over.
         self.reconnect_reset_s = float(cfg.get("reconnect_reset_after_seconds", 60))
@@ -216,22 +255,36 @@ class Collector:
         subscribe: messages sent right after on_open, for venues that take
         subscriptions as messages rather than in the URL. app_ping: (interval,
         message) for venues that want a ping of their own on top of the
-        WebSocket one (Bybit drops a connection without it)."""
+        WebSocket one (Bybit drops a connection without it).
+
+        Before the venue's forced close, the connection is rotated: a second
+        one takes over without a gap (_consume), and neither on_close nor
+        on_open runs - the state they reset carries straight on."""
         attempt = 0
+        handover: _Rotation | None = None
         while True:
             started = time.monotonic()
             opened: float | None = None
             floor = 0.0
             st = self._stat(stream)
+            cm = None
+            rotated: _Rotation | None = None
+            skip: set | None = None
             try:
-                self._event(stream, "start", url)
-                # Only passed when set: proxy=None would turn off the
-                # environment proxy that connectors without one get today.
-                kw = {"proxy": self.proxy} if self.proxy else {}
-                async with websockets.connect(
-                    url, open_timeout=20, ping_interval=self.ws_ping_interval,
-                    ping_timeout=self.ws_ping_timeout, max_size=16 * 1024 * 1024, **kw,
-                ) as ws:
+                if handover is not None:
+                    rot, handover = handover, None
+                    cm, ws = rot.cm, rot.ws
+                    started = opened = rot.opened
+                    self._ws[stream] = ws
+                    replayed = self._replay(rot, stream, st, handle)
+                    skip = rot.seen
+                    self._event(stream, "rotate", f"switched to the second connection: {replayed}")
+                    log.info("%s rotated to a new connection", stream)
+                else:
+                    self._event(stream, "start", url)
+                    pending = self._connect(url)
+                    ws = await pending.__aenter__()
+                    cm = pending
                     opened = time.monotonic()
                     st.last_msg_monotonic = time.monotonic()
                     self._event(stream, "open")
@@ -241,7 +294,9 @@ class Collector:
                         on_open()
                     for msg in subscribe or ():
                         await ws.send(msg)
-                    await self._consume(ws, stream, st, handle, started, app_ping)
+                rotated = await self._consume(
+                    ws, stream, st, handle, started, app_ping, url=url, subscribe=subscribe,
+                    skip=skip, skip_until=time.monotonic() + self.rotation_overlap_s)
             except asyncio.CancelledError:
                 self._event(stream, "stop")
                 raise
@@ -256,9 +311,23 @@ class Collector:
                     log.error("%s: handshake refused with HTTP %d, waiting %.0fs",
                               stream, status, floor)
             finally:
-                self._ws.pop(stream, None)
-                if on_close:
-                    on_close()
+                if cm is not None:
+                    if rotated is not None:
+                        # The first connection of a rotation: nothing reads it
+                        # any more, and its close handshake need not hold the
+                        # second one up.
+                        self._event(stream, "close", "rotated: the first connection")
+                        self._close_later(cm, stream)
+                    else:
+                        await self._close(cm)
+                if rotated is None:
+                    self._ws.pop(stream, None)
+                    if on_close:
+                        on_close()
+            if rotated is not None:
+                handover = rotated
+                attempt = 0
+                continue
             # Keep the sequence state: the jump across this reconnect is the
             # measurement of what the outage cost us. Only the trade stream
             # feeds the tracker; another stream's reconnect would tag a gap
@@ -276,47 +345,255 @@ class Collector:
             self._event(stream, "reconnect", f"attempt={attempt} in {delay:.1f}s")
             await asyncio.sleep(delay)
 
+    def _connect(self, url: str):
+        """websockets.connect() for one connection of a stream, not entered."""
+        # Only passed when set: proxy=None would turn off the environment
+        # proxy that connectors without one get today.
+        kw = {"proxy": self.proxy} if self.proxy else {}
+        return websockets.connect(
+            url, open_timeout=20, ping_interval=self.ws_ping_interval,
+            ping_timeout=self.ws_ping_timeout, max_size=16 * 1024 * 1024, **kw,
+        )
+
+    @staticmethod
+    async def _close(cm) -> None:
+        """Leave an entered websockets.connect(); a failure to close is moot."""
+        with contextlib.suppress(Exception):
+            await cm.__aexit__(None, None, None)
+
+    def _close_later(self, cm, stream: str) -> None:
+        t = asyncio.create_task(self._close(cm), name=f"close:{stream}")
+        self._bg.add(t)
+        t.add_done_callback(self._bg.discard)
+
     async def _consume(self, ws, stream: str, st: StreamStats, handle, started: float,
-                       app_ping: tuple[float, str] | None = None) -> None:
+                       app_ping: tuple[float, str] | None = None, *, url: str = "",
+                       subscribe: list[str] | None = None, skip: set | None = None,
+                       skip_until: float = 0.0) -> _Rotation | None:
+        """Read one connection until it is done. Returns None when it ended
+        by itself (a stall), or the rotation whose second connection is to
+        take over. Any other end is an exception.
+
+        ROTATION. Venues force-close long-lived connections (Binance at 24 h).
+        Closing first and reconnecting after costs every order book its state:
+        a resync, and on BTC some two hours of understated depth while the
+        book relearns its far levels. So once the connection is old enough, a
+        second one is opened and subscribed alongside it (_rotation_reader).
+        This one keeps feeding the handlers; the second one's messages wait in
+        a buffer. After rotation_overlap_seconds the second one takes over:
+        _ws_loop hands its buffer to the handlers, skipping what this one has
+        already handled, and reads it from then on.
+
+        What counts as already handled is per stream: messages with a key
+        (_rotation_key) are skipped by key, and an order book skips the
+        updates it has applied by their update id. Both streams send the same
+        sequence, so nothing is lost or doubled and no false gap appears.
+        A second connection that lags behind the first still delivers some of
+        what the first handled after the switch; so on the connection that
+        took over, `skip` (the first one's keys) and _rotating() hold for
+        another rotation_overlap_seconds, until `skip_until`.
+
+        A second connection that fails is tried again later; this one ending
+        during the overlap just hands over early. Without a url (a caller
+        that cannot reopen) the old way stands: close, and let the loop
+        reconnect."""
         stall_after = float(self.stall.get(stream, 300))
         last_ping = time.monotonic()
-        while True:
-            if app_ping and time.monotonic() - last_ping >= app_ping[0]:
-                await ws.send(app_ping[1])
-                last_ping = time.monotonic()
-            if time.monotonic() - started > self.reconnect_after:
-                # Venues force-close long-lived connections (Binance at 24h).
-                # Rotating first turns an abrupt drop into a controlled one.
-                self._event(stream, "close", "scheduled rotation before the venue's limit")
-                return
-            try:
-                raw = await asyncio.wait_for(ws.recv(), timeout=5)
-            except asyncio.TimeoutError:
+        rotate_at = started + self.reconnect_after
+        rot: _Rotation | None = None
+        handed: _Rotation | None = None
+        try:
+            while True:
+                mono = time.monotonic()
+                if skip is not None and mono >= skip_until:
+                    skip = None
+                    self._catchup.discard(stream)
+                if app_ping and mono - last_ping >= app_ping[0]:
+                    await ws.send(app_ping[1])
+                    last_ping = time.monotonic()
+                if rot is None and mono > rotate_at:
+                    if not url:
+                        self._event(stream, "close", "scheduled rotation before the venue's limit")
+                        return None
+                    rot = self._start_rotation(stream, url, subscribe, app_ping)
+                if rot is not None:
+                    if rot.failed is not None:
+                        self._event(stream, "rotate",
+                                    f"second connection failed: {type(rot.failed).__name__}: "
+                                    f"{rot.failed}; staying on the first, next try in "
+                                    f"{self.rotation_retry_s:.0f}s")
+                        log.warning("%s rotation failed: %s", stream, rot.failed)
+                        self._abort_rotation(rot, stream)
+                        rot = None
+                        rotate_at = mono + self.rotation_retry_s
+                    elif rot.ready and mono - rot.opened >= self.rotation_overlap_s:
+                        handed = await self._take_over(rot)
+                        if handed is not None:
+                            return handed
+                        # it failed at the last moment: try later
+                        self._event(stream, "rotate",
+                                    f"second connection failed at the switch: "
+                                    f"{type(rot.failed).__name__}: {rot.failed}; staying on the "
+                                    f"first, next try in {self.rotation_retry_s:.0f}s")
+                        self._abort_rotation(rot, stream)
+                        rot = None
+                        rotate_at = mono + self.rotation_retry_s
+                try:
+                    # A short wait while a rotation runs, so the switch is on time.
+                    raw = await asyncio.wait_for(ws.recv(), timeout=1 if rot else 5)
+                except asyncio.TimeoutError:
+                    if st.silent_for() > stall_after:
+                        self._event(
+                            stream, "stall",
+                            f"no messages for {st.silent_for():.0f}s (limit {stall_after:.0f}s)",
+                        )
+                        log.error("%s stalled for %.0fs, reconnecting", stream, st.silent_for())
+                        if rot is not None and rot.ready:
+                            handed = await self._take_over(rot)
+                        return handed
+                    self._roll_health()
+                    continue
+                except Exception as exc:
+                    if rot is None or not rot.ready:
+                        raise
+                    self._event(stream, "rotate",
+                                f"first connection ended during the overlap "
+                                f"({type(exc).__name__}: {exc}); the second takes over")
+                    handed = await self._take_over(rot)
+                    if handed is None:
+                        raise
+                    return handed
+                self._process(stream, raw, now_ms(), st, handle,
+                              seen=rot.seen if rot is not None else None, skip=skip)
+                # Checked here too: a stream whose every message fails never goes
+                # quiet for the 5 s recv timeout, yet produces nothing.
                 if st.silent_for() > stall_after:
-                    self._event(
-                        stream, "stall",
-                        f"no messages for {st.silent_for():.0f}s (limit {stall_after:.0f}s)",
-                    )
-                    log.error("%s stalled for %.0fs, reconnecting", stream, st.silent_for())
-                    return
+                    self._event(stream, "stall",
+                                f"no usable messages for {st.silent_for():.0f}s (limit {stall_after:.0f}s)")
+                    log.error("%s produced nothing for %.0fs, reconnecting", stream, st.silent_for())
+                    if rot is not None and rot.ready:
+                        handed = await self._take_over(rot)
+                    return handed
                 self._roll_health()
-                continue
-            recv_ms = now_ms()
-            payload = None
-            try:
-                payload = self._unwrap(json.loads(raw))
-                if payload is not None:     # None: a control message, already handled
-                    handle(payload, recv_ms, len(raw), st)
-            except Exception as exc:  # noqa: BLE001 - one message must not end the stream
-                self._bad_message(stream, raw, payload, exc)
-            # Checked here too: a stream whose every message fails never goes
-            # quiet for the 5 s recv timeout, yet produces nothing.
-            if st.silent_for() > stall_after:
-                self._event(stream, "stall",
-                            f"no usable messages for {st.silent_for():.0f}s (limit {stall_after:.0f}s)")
-                log.error("%s produced nothing for %.0fs, reconnecting", stream, st.silent_for())
-                return
-            self._roll_health()
+        finally:
+            self._catchup.discard(stream)
+            if rot is not None and rot is not handed:
+                self._abort_rotation(rot, stream)
+
+    def _process(self, stream: str, raw, recv_ms: float, st: StreamStats, handle,
+                 seen: set | None = None, skip: set | None = None) -> str:
+        """Decode one message and hand it to the stream's handler. During a
+        rotation, `seen` collects the keys of what the first connection
+        handles, and `skip` drops what the second one buffered with those
+        keys. Returns what became of the message (PROCESS_OUTCOMES):
+        "control" (a reply, not data), "duplicate" (skipped by its key),
+        "new" (handed on, its key not seen), "unkeyed" (handed on with no key:
+        the handler alone knows whether it held it already)."""
+        payload = None
+        outcome = "unkeyed"
+        try:
+            payload = self._unwrap(json.loads(raw))
+            if payload is None:         # a control message, already handled
+                return "control"
+            if seen is not None or skip is not None:
+                key = self._rotation_key(stream, payload)
+                if key is not None:
+                    if skip is not None and key in skip:
+                        return "duplicate"
+                    if seen is not None:
+                        seen.add(key)
+                    outcome = "new"
+            handle(payload, recv_ms, len(raw), st)
+        except Exception as exc:  # noqa: BLE001 - one message must not end the stream
+            self._bad_message(stream, raw, payload, exc)
+        return outcome
+
+    def _rotation_key(self, stream: str, payload):
+        """What identifies a message across two connections of `stream`, for
+        a rotation not to handle it twice; None leaves it to the handler.
+        Order books return None: they skip applied updates by update id."""
+        return None
+
+    # ---------------------------------------------------------------- rotation
+
+    def _start_rotation(self, stream: str, url: str, subscribe: list[str] | None,
+                        app_ping: tuple[float, str] | None) -> _Rotation:
+        rot = _Rotation()
+        self._event(stream, "rotate", "opening a second connection before the venue's limit")
+        log.info("%s: rotating, opening a second connection", stream)
+        rot.task = asyncio.create_task(self._rotation_reader(rot, stream, url, subscribe, app_ping),
+                                       name=f"rotate:{stream}")
+        return rot
+
+    async def _rotation_reader(self, rot: _Rotation, stream: str, url: str,
+                               subscribe: list[str] | None,
+                               app_ping: tuple[float, str] | None) -> None:
+        """Open and subscribe the second connection, then buffer what it
+        sends until _take_over stops this task. A failure is left in
+        rot.failed for _consume to see."""
+        try:
+            cm = self._connect(url)
+            ws = await cm.__aenter__()
+            rot.cm, rot.ws = cm, ws
+            rot.opened = time.monotonic()
+            self._event(stream, "rotate", "second connection open")
+            for msg in subscribe or ():
+                await ws.send(msg)
+            last_ping = time.monotonic()
+            while True:
+                if app_ping and time.monotonic() - last_ping >= app_ping[0]:
+                    await ws.send(app_ping[1])
+                    last_ping = time.monotonic()
+                try:
+                    raw = await asyncio.wait_for(ws.recv(), timeout=1)
+                except asyncio.TimeoutError:
+                    continue
+                rot.buffer.append((raw, now_ms()))
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:  # noqa: BLE001
+            rot.failed = exc
+
+    async def _take_over(self, rot: _Rotation) -> _Rotation | None:
+        """Stop buffering; the rotation's connection is then the caller's to
+        read. None if it failed meanwhile. Cancelling a pending recv() loses
+        nothing (websockets >= 14): the message stays for the next one."""
+        assert rot.task is not None
+        rot.task.cancel()
+        await asyncio.wait([rot.task])
+        return rot if rot.failed is None and rot.ws is not None else None
+
+    def _abort_rotation(self, rot: _Rotation, stream: str) -> None:
+        if rot.task is not None:
+            rot.task.cancel()
+        if rot.cm is not None:
+            self._close_later(rot.cm, stream)
+            rot.cm = rot.ws = None
+
+    def _replay(self, rot: _Rotation, stream: str, st: StreamStats, handle) -> str:
+        """Hand a rotation's buffered messages to the handler, in order,
+        skipping those the first connection handled. From here until the
+        catch-up ends (_consume), _rotating(stream) is True. Returns what
+        became of them, for the switch event."""
+        self._catchup.add(stream)
+        n = dict.fromkeys(PROCESS_OUTCOMES, 0)
+        for raw, recv_ms in rot.buffer:
+            n[self._process(stream, raw, recv_ms, st, handle, skip=rot.seen)] += 1
+        parts = [f"{n['duplicate']} duplicates by key"] if n["duplicate"] else []
+        if n["new"]:
+            parts.append(f"{n['new']} new")
+        if n["unkeyed"]:
+            parts.append(f"{n['unkeyed']} to the handler, which skips by sequence what it holds")
+        if n["control"]:
+            parts.append(f"{n['control']} control replies")
+        return f"{len(rot.buffer)} buffered" + (": " + ", ".join(parts) if parts else "")
+
+    def _rotating(self, stream: str) -> bool:
+        """True while `stream` has just switched connections and may still
+        get updates its state already holds. A handler that dedupes by its
+        own sequence (an order book's update id) skips those then, instead
+        of reading them as a break."""
+        return stream in self._catchup
 
     def _bad_message(self, stream: str, raw, payload, exc: Exception) -> None:
         """A message the stream's handler could not take: skip it and count it.

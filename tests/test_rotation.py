@@ -1,0 +1,474 @@
+"""Rotation without a gap: before the venue's forced close a second connection
+is opened alongside the first, takes over after the overlap, and every message
+is handled once, in order, with no reconnect and no reset of the state that a
+reconnect resets.
+
+The connections run on a virtual clock: each one delivers its messages at
+their own times, and the clock moves to the earliest message of all open
+connections, so two connections interleave as they would live."""
+
+import asyncio, json, logging, sys, time, types
+from pathlib import Path
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
+try:
+    import websockets  # noqa: F401
+except ModuleNotFoundError:  # base only calls websockets.connect, replaced here
+    sys.modules["websockets"] = types.ModuleType("websockets")
+
+from ingest.exchanges import base
+from ingest.exchanges.base import Collector
+from ingest.exchanges.binance_um import BinanceUM
+from ingest.exchanges.bybit_linear import BybitLinear
+import ingest.health as health
+
+logging.disable(logging.CRITICAL)
+
+fails = []
+def check(name, got, want):
+    if got == want: print(f"  PASS  {name}")
+    else: print(f"  FAIL  {name}: got {got!r}, want {want!r}"); fails.append(name)
+
+
+class Clock:
+    t = 1000.0
+    def monotonic(self): return self.t
+
+clock = Clock()
+fake_time = types.SimpleNamespace(monotonic=clock.monotonic, time=time.time,
+                                  strftime=time.strftime, gmtime=time.gmtime)
+base.time = fake_time
+health.time = fake_time
+base.random = types.SimpleNamespace(random=lambda: 0.5)
+real_sleep = asyncio.sleep
+
+INF = float("inf")
+live: set = set()       # connections open (entered and not closed or dropped)
+QUIET = object()        # a script slot: recv() times out here, as wait_for would
+
+
+class TimedWS:
+    """Delivers each (t, msg) of `script` at virtual time t; at `end` the
+    venue drops it. The clock only moves to the earliest pending time of all
+    open connections, so none runs ahead of another."""
+    def __init__(self, script, end=INF, name=""):
+        self.script, self.end, self.name = list(script), end, name
+        self.sent, self.closed = [], False
+    def next_t(self):
+        return self.script[0][0] if self.script else self.end
+    async def recv(self):
+        while True:
+            await real_sleep(0)      # a real recv always yields; other tasks run
+            nt = self.next_t()
+            if nt <= clock.t or nt <= min(w.next_t() for w in live):
+                if nt == INF:
+                    raise AssertionError(f"{self.name}: virtual time stuck")
+                clock.t = max(clock.t, nt)
+                if self.script:
+                    m = self.script.pop(0)[1]
+                    if m is QUIET:
+                        raise asyncio.TimeoutError
+                    return m
+                live.discard(self)
+                raise ConnectionResetError(f"{self.name} dropped by the venue")
+    async def send(self, m): self.sent.append(m)
+
+
+class FakeConnect:
+    def __init__(self, what): self.what = what
+    async def __aenter__(self):
+        if isinstance(self.what, Exception):
+            raise self.what
+        self.what.opened_at = clock.t
+        live.add(self.what)
+        return self.what
+    async def __aexit__(self, *a):
+        self.what.closed = True
+        live.discard(self.what)
+        return False
+
+
+class FakeSink:
+    insert_errors = dropped_rows = 0
+    def __init__(self): self.rows = []
+    def write(self, table, row): self.rows.append((table, row))
+    def queued_rows(self): return 0
+    def unknown_columns(self): return 0
+    def of(self, table): return [r for t, r in self.rows if t == table]
+    def events(self, kind=None):
+        return [r for r in self.of("ops.connection_events") if kind is None or r["event"] == kind]
+
+
+class FakeStatsd:
+    def __init__(self): self.counters = {}
+    def incr(self, name, n=1): self.counters[name] = self.counters.get(name, 0) + n
+    def gauge(self, *a, **k): pass
+    def prime(self, *a): pass
+
+
+class C(Collector):
+    """Messages {"id": n}; the id is the rotation key."""
+    EXCHANGE = "test"
+    def __init__(self, cfg=None):
+        self.sink, self.sd = FakeSink(), FakeStatsd()
+        super().__init__({"reconnect_after_hours": 10 / 3600, "rotation_overlap_seconds": 3,
+                          "rotation_retry_seconds": 5, **(cfg or {})},
+                         self.sink, focus=[], sd=self.sd)
+    def _rotation_key(self, stream, payload):
+        return payload.get("id")
+
+
+def msgs(first, last, at, step=1.0, key="id"):
+    """Messages first..last, the first at time `at`, one per `step` s."""
+    return [(at + (i - first) * step, json.dumps({key: i})) for i in range(first, last + 1)]
+
+
+def run(c, plan, handle, stream="s", stop_after=1, subscribe=None, on_open=None, on_close=None):
+    """Run c._ws_loop over `plan` (a TimedWS or exception per connect) until
+    `stop_after` reconnect pauses. Returns the pauses and the connect URLs."""
+    plan = list(plan)
+    pauses, urls = [], []
+    live.clear()
+
+    def connect(url, **kw):
+        urls.append(url)
+        return FakeConnect(plan.pop(0) if plan else ConnectionRefusedError("plan exhausted"))
+
+    async def sleep(s, *a):
+        pauses.append(s)
+        clock.t += s
+        if len(pauses) >= stop_after:
+            raise asyncio.CancelledError
+        await real_sleep(0)
+
+    async def go():
+        base.websockets.connect = connect
+        asyncio.sleep = sleep
+        try:
+            await c._ws_loop(stream, "wss://x", handle, subscribe=subscribe,
+                             on_open=on_open, on_close=on_close)
+        except asyncio.CancelledError:
+            pass
+        finally:
+            asyncio.sleep = real_sleep
+    asyncio.run(go())
+    return pauses, urls
+
+
+def ids_handler(out):
+    return lambda p, recv_ms, nbytes, st: (out.append(p["id"]), st.observe(nbytes=nbytes, rows=1, lag_ms=0, symbol=None))
+
+
+def details(c):
+    return [r["detail"] for r in c.sink.events("rotate")]
+
+
+# ------------------------------------------------------------------ the loop
+#
+# Every collector here rotates when a connection is 10 s old, with a 3 s
+# overlap and a 5 s retry. A connection that takes over ends before it is
+# 10 s old itself, unless the test is about the next rotation.
+
+for name, lag in (("second connection behind the first", 0.6),
+                  ("second connection ahead of the first", -0.6),
+                  ("both in step", 0.0)):
+    print(f"== rotation, {name}")
+    clock.t = 1000.0
+    c, got, hooks = C(), [], []
+    # The first connection: ids 1..40, one a second from t=1001. The rotation
+    # starts at 1011 and switches at 1014, long before its drop at 1041.
+    a = TimedWS(msgs(1, 40, 1001), end=1041, name="A")
+    # The second one opens at 1011 and sends the same stream from id 12 on,
+    # shifted by `lag`, until it is dropped at 1020.5.
+    b = TimedWS(msgs(12, 19, 1012 + lag), end=1020.5, name="B")
+    pauses, urls = run(c, [a, b], ids_handler(got), subscribe=["sub"],
+                       on_open=lambda: hooks.append("open"), on_close=lambda: hooks.append("close"))
+    check("every id once, in order", got, list(range(1, 20)))
+    check("two connections, the second subscribed too", (len(urls), a.sent, b.sent), (2, ["sub"], ["sub"]))
+    check("one start, and a reconnect only when the second is dropped",
+          (len(c.sink.events("start")), len(c.sink.events("reconnect"))), (1, 1))
+    check("on_open once, on_close only when the second ends", hooks, ["open", "close"])
+    check("the first connection is closed", a.closed, True)
+    check("second opened when the first was 10 s old", b.opened_at, 1011.0)
+    check("rotate events", [d.split(":")[0] for d in details(c)],
+          ["opening a second connection before the venue's limit", "second connection open",
+           "switched to the second connection"])
+    if lag > 0:     # switch at 1014: the second one has sent 12 and 13
+        check("the switch says what became of the buffer", details(c)[2],
+              "switched to the second connection: 2 buffered: 2 duplicates by key")
+    check("the switch closes the first connection",
+          [r["detail"] for r in c.sink.events("close")], ["rotated: the first connection"])
+    check("catch-up over once the second connection ends", c._catchup, set())
+
+print("== the next rotation is timed from the second connection's opening")
+clock.t = 1000.0
+c, got = C(), []
+a = TimedWS(msgs(1, 30, 1001), name="A")
+b = TimedWS(msgs(12, 30, 1012), name="B")
+d = TimedWS(msgs(23, 30, 1023), end=1031, name="D")
+pauses, urls = run(c, [a, b, d], ids_handler(got))
+check("rotated twice, every id once", got, list(range(1, 31)))
+check("third connection opened 10 s after the second", d.opened_at, 1022.0)
+check("three connections, one start", (len(urls), len(c.sink.events("start"))), (3, 1))
+
+print("== a second connection that fails: stay on the first, try again later")
+clock.t = 1000.0
+c, got = C(), []
+a = TimedWS(msgs(1, 40, 1001), end=1041, name="A")
+b = TimedWS(msgs(19, 26, 1019), end=1027.5, name="B")
+pauses, urls = run(c, [a, ConnectionRefusedError("refused"), b], ids_handler(got))
+check("nothing lost or doubled", got, list(range(1, 27)))
+check("failure logged with the retry", details(c)[1],
+      "second connection failed: ConnectionRefusedError: refused; staying on the first, next try in 5s")
+# seen at 1012, the first message after the failure; retried past 1017
+check("tried again 5 s after the failure was seen", b.opened_at, 1018.0)
+check("no reconnect pause before the second one ends", pauses, [1.0])
+
+print("== the first connection ends during the overlap: the second takes over early")
+clock.t = 1000.0
+c, got = C(), []
+a = TimedWS(msgs(1, 12, 1001), end=1012.5, name="A")
+b = TimedWS(msgs(12, 20, 1012.2), end=1020.9, name="B")
+pauses, urls = run(c, [a, b], ids_handler(got))
+check("nothing lost or doubled", got, list(range(1, 21)))
+check("the early hand-over is logged", details(c)[2].startswith("first connection ended during the overlap"), True)
+check("no reconnect for it", len(c.sink.events("reconnect")), 1)
+
+print("== the first connection ends before the second is open: an ordinary reconnect")
+clock.t = 1000.0
+c, got, hooks = C(), [], []
+a = TimedWS(msgs(1, 11, 1001), end=1011.5, name="A")
+plan = [a, ConnectionRefusedError("not yet"), TimedWS(msgs(13, 15, 1013), end=1016, name="N")]
+pauses, urls = run(c, plan, ids_handler(got), on_open=lambda: hooks.append("open"),
+                   on_close=lambda: hooks.append("close"), stop_after=2)
+check("reconnected the old way, open/close hooks run", hooks, ["open", "close", "open", "close"])
+check("the gap is the outage's", got, [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 13, 14, 15])
+
+print("== a stall during the overlap hands over instead of reconnecting")
+clock.t = 1000.0
+c, got = C({"stall_seconds": {"s": 1.5}}), []
+a = TimedWS(msgs(1, 11, 1001) + [(1012, QUIET), (1013, QUIET)], end=1100, name="A")
+b = TimedWS(msgs(12, 20, 1012), end=1020.9, name="B")
+pauses, urls = run(c, [a, b], ids_handler(got))
+check("stall logged", len(c.sink.events("stall")), 1)
+check("the second took over", got, list(range(1, 21)))
+check("the first closed", a.closed, True)
+check("no reconnect for it", len(c.sink.events("reconnect")), 1)
+
+print("== cancelled during the overlap: the second connection is closed too")
+clock.t = 1000.0
+c, got = C(), []
+a = TimedWS(msgs(1, 30, 1001), name="A")
+b = TimedWS(msgs(12, 30, 1012), name="B")
+def handle(p, *rest):
+    got.append(p["id"])
+    if p["id"] == 12:
+        raise asyncio.CancelledError
+async def cancelled():
+    live.clear()
+    plan = iter([FakeConnect(a), FakeConnect(b)])
+    base.websockets.connect = lambda url, **kw: next(plan)
+    try:
+        await c._ws_loop("s", "wss://x", handle)
+    except asyncio.CancelledError:
+        pass
+    for _ in range(5):
+        await real_sleep(0)          # background closes
+asyncio.run(cancelled())
+check("both connections closed", (a.closed, b.closed), (True, True))
+check("stop logged", len(c.sink.events("stop")), 1)
+
+
+# ------------------------------------------------------------- the venues
+
+def bn_make():
+    sink = FakeSink()
+    c = BinanceUM({"depth": {"enabled": True, "symbols": ["BTCUSDT"]},
+                   "reconnect_after_hours": 10 / 3600, "rotation_overlap_seconds": 3},
+                  sink, focus=["BTCUSDT"], sd=FakeStatsd())
+    return c, sink
+
+def bn_depth(u, b=None):
+    return {"e": "depthUpdate", "E": 1_789_029_900_000 + u, "T": 1_789_029_900_000 + u,
+            "s": "BTCUSDT", "U": u, "u": u, "pu": u - 1,
+            "b": [[f"{99 - (u % 7) * 0.1:.1f}", str(u)]], "a": [["101.0", "1"]]}
+
+def bn_stream(first, last, at, lag=0.0):
+    wrap = lambda e: json.dumps({"stream": "btcusdt@depth@100ms", "data": e})
+    return [(at + (u - first) + lag, wrap(bn_depth(u))) for u in range(first, last + 1)]
+
+for name, lag in (("behind", 0.6), ("ahead", -0.6)):
+    print(f"== Binance depth: rotation with the second connection {name}, no resync")
+    clock.t = 1000.0
+    c, sink = bn_make()
+    sync = c.depth["BTCUSDT"]
+    # Live from a snapshot already; on_open would reset it (a fresh start is
+    # not what is tested here, and the loop tests show on_open does not run
+    # at a rotation).
+    sync.on_snapshot({"lastUpdateId": 101, "bids": [["99.0", "1"]], "asks": [["101.0", "1"]]})
+    c._depth_open = True
+    a = TimedWS(bn_stream(101, 140, 1001), end=1041, name="A")
+    b = TimedWS(bn_stream(112, 120, 1012, lag), end=1020.9, name="B")
+    trail = []
+    def handle(p, *rest, _c=c, _s=sync):
+        _c._handle_depth(p, *rest)
+        trail.append(_s.book.last_update_id)
+    run(c, [a, b], handle, stream="depth", on_close=c._depth_on_close)
+    check("the book never steps back", all(x <= y for x, y in zip(trail, trail[1:])), True)
+    # the reference: the same events on one connection
+    ref = type(sync)("BTCUSDT")
+    ref.on_snapshot({"lastUpdateId": 101, "bids": [["99.0", "1"]], "asks": [["101.0", "1"]]})
+    for u in range(101, 121):
+        ref.on_event(bn_depth(u))
+    check("no resync", ([r["detail"] for r in sink.events("resync")], sync.resyncs), ([], 0))
+    check("book on the last update id", sync.book.last_update_id, 120)
+    check("same book as one connection would give", (sync.book.bids, sync.book.asks),
+          (ref.book.bids, ref.book.asks))
+
+print("== Binance trades: no duplicate and no false sequence gap across the rotation")
+for lag in (0.6, -0.6):
+    clock.t = 1000.0
+    c, sink = bn_make()
+    trade = lambda a_id: json.dumps({"stream": "btcusdt@aggTrade", "data": {
+        "e": "aggTrade", "E": 1_789_029_900_000 + a_id, "s": "BTCUSDT", "a": a_id, "p": "100",
+        "q": "1", "f": a_id, "l": a_id, "T": 1_789_029_900_000 + a_id, "m": False}})
+    a = TimedWS([(1000 + i, trade(500 + i)) for i in range(1, 41)], end=1041, name="A")
+    b = TimedWS([(1000 + i + lag, trade(500 + i)) for i in range(12, 21)], end=1020.9, name="B")
+    run(c, [a, b], c._handle_agg, stream="agg_trade")
+    ids = [r["agg_id"] for r in sink.of("market.trades")]
+    check(f"lag {lag:+}: every trade once, in order", ids, list(range(501, 521)))
+    check(f"lag {lag:+}: no sequence gap", sink.of("ops.sequence_gaps"), [])
+
+print("== Binance liquidations and mark price: keys tell the copies apart")
+c, _ = bn_make()
+liq = {"e": "forceOrder", "E": 5, "o": {"s": "BTCUSDT", "T": 4, "S": "SELL", "q": "1", "p": "9", "z": "1"}}
+check("same liquidation, same key", c._rotation_key("force_order", liq),
+      c._rotation_key("force_order", json.loads(json.dumps(liq))))
+check("another liquidation, another key", c._rotation_key("force_order", {**liq, "E": 6}) ==
+      c._rotation_key("force_order", liq), False)
+check("mark array keyed by its second", c._rotation_key("mark_price", [{"E": 7, "s": "BTCUSDT"}]), (7, "BTCUSDT"))
+check("depth left to the book", c._rotation_key("depth", bn_depth(1)), None)
+
+
+def by_make():
+    sink = FakeSink()
+    c = BybitLinear({"depth": {"enabled": True, "symbols": ["BTCUSDT"], "levels": 50},
+                     "reconnect_after_hours": 10 / 3600, "rotation_overlap_seconds": 3},
+                    sink, focus=["BTCUSDT"], sd=FakeStatsd())
+    return c, sink
+
+def by_level(u):
+    return [[f"{99 - (u % 7) * 0.1:.1f}", str(u)]]
+
+def by_book_msg(kind, u, book=None):
+    if kind == "snapshot":
+        b, a = book
+    else:
+        b, a = by_level(u), [["101.0", str(u % 3 + 1)]]
+    return {"topic": "orderbook.50.BTCUSDT", "type": kind, "ts": 1_789_029_900_000 + u,
+            "cts": 1_789_029_900_000 + u, "data": {"s": "BTCUSDT", "b": b, "a": a, "u": u, "seq": 9000 + u}}
+
+def by_reference(last):
+    """Book after update `last` on one connection, from a snapshot at 100."""
+    from ingest.exchanges.bybit_linear_depth import BybitBook
+    ref = BybitBook("BTCUSDT", 50)
+    ref.on_message(by_book_msg("snapshot", 100, ([["99.0", "1"]], [["101.0", "1"]])))
+    for u in range(101, last + 1):
+        ref.on_message(by_book_msg("delta", u))
+    return ref
+
+for name, lag in (("behind", 0.6), ("ahead", -0.6)):
+    print(f"== Bybit depth: rotation with the second connection {name}, opening snapshot skipped")
+    clock.t = 1000.0
+    c, sink = by_make()
+    sync = c.depth["BTCUSDT"]
+    first = [(1000.5, json.dumps(by_book_msg("snapshot", 100, ([["99.0", "1"]], [["101.0", "1"]]))))]
+    first += [(1000 + (u - 100), json.dumps(by_book_msg("delta", u))) for u in range(101, 141)]
+    # The second connection opens at 1011 with a snapshot of the book at u=110
+    # (taken behind what the first one has applied), then the deltas after it.
+    snap = by_reference(110).book
+    second = [(1011.1, json.dumps(by_book_msg("snapshot", 110, (
+        [[str(p), str(q)] for p, q in snap.bids.items()], [[str(p), str(q)] for p, q in snap.asks.items()]))))]
+    second += [(1000 + (u - 100) + lag, json.dumps(by_book_msg("delta", u))) for u in range(111, 121)]
+    a = TimedWS(first, end=1041, name="A")
+    b = TimedWS(second, end=1020.9, name="B")
+    trail = []
+    def handle(p, *rest, _c=c, _s=sync):
+        _c._handle_depth(p, *rest)
+        trail.append(_s.book.last_update_id)
+    run(c, [a, b], handle, stream="depth", on_open=c._depth_on_open, on_close=c._depth_on_close)
+    check("the book never steps back to the second connection's snapshot",
+          all(x <= y for x, y in zip(trail, trail[1:])), True)
+    ref = by_reference(120)
+    # resyncs counts the reset at the first open too, before any snapshot
+    check("no resync after going live", ([r["detail"] for r in sink.events("resync")], sync.resyncs), ([], 1))
+    check("book on the last update id", sync.book.last_update_id, 120)
+    check("same book as one connection would give", (sync.book.bids, sync.book.asks),
+          (ref.book.bids, ref.book.asks))
+    check("synced once, at the start", len(sink.events("synced")), 1)
+    sw = [r["detail"] for r in sink.events("rotate") if r["detail"].startswith("switched")]
+    check("no key for depth: the switch says the book dedupes",
+          sw and sw[0].endswith("to the handler, which skips by sequence what it holds"), True)
+
+print("== Bybit depth: outside a rotation a snapshot still replaces the book (u = 1 after a restart)")
+c, sink = by_make()
+sync = c.depth["BTCUSDT"]
+st = c._stat("depth")
+c._handle_depth(by_book_msg("snapshot", 500, ([["99.0", "1"]], [["101.0", "1"]])), 0, 1, st)
+c._handle_depth(by_book_msg("snapshot", 1, ([["98.0", "1"]], [["102.0", "1"]])), 0, 1, st)
+check("restart snapshot loaded", (sync.book.last_update_id, sorted(sync.book.bids)), (1, [98.0]))
+
+print("== Bybit trades: no duplicate across the rotation")
+for lag in (0.6, -0.6):
+    clock.t = 1000.0
+    c, sink = by_make()
+    tr = lambda i: json.dumps({"topic": "publicTrade.BTCUSDT", "type": "snapshot", "ts": 1_789_029_900_000 + i,
+                               "data": [{"T": 1_789_029_900_000 + i, "s": "BTCUSDT", "S": "Buy", "v": "1",
+                                         "p": "100", "i": f"uuid-{i}", "seq": 7000 + i}]})
+    a = TimedWS([(1000 + i, tr(i)) for i in range(1, 41)], end=1041, name="A")
+    # the second connection opens with the reply to its subscription
+    reply = json.dumps({"success": True, "ret_msg": "", "op": "subscribe", "req_id": "agg_trade"})
+    b = TimedWS([(1011.05, reply)] + [(1000 + i + lag, tr(i)) for i in range(12, 21)],
+                end=1020.9, name="B")
+    run(c, [a, b], c._handle_trade, stream="agg_trade")
+    check(f"lag {lag:+}: every trade once, in order",
+          [r["trade_id"] for r in sink.of("market.trades")], [f"uuid-{i}" for i in range(1, 21)])
+    sw = [r["detail"] for r in sink.events("rotate") if r["detail"].startswith("switched")]
+    check(f"lag {lag:+}: the subscription reply is counted as such, not as a trade",
+          sw[0].split(": ", 1)[1].endswith("duplicates by key, 1 control replies"), True)
+
+print("== Bybit tickers: the second connection's snapshot does not set the state back")
+for lag in (0.6, -0.6):
+    clock.t = 1000.0
+    c, sink = by_make()
+    hooks = []
+    tk = lambda i, kind="delta", **f: json.dumps({"topic": "tickers.BTCUSDT", "type": kind,
+                                                  "ts": 1_789_029_900_000 + i * 1000,
+                                                  "data": {"symbol": "BTCUSDT", **f}})
+    first = [(1000.5, tk(0, "snapshot", markPrice="100", indexPrice="100"))]
+    first += [(1000 + i, tk(i, markPrice=str(100 + i))) for i in range(1, 41)]
+    # opens at 1011 with a snapshot as of 1010.5: mark 110, index as at start
+    second = [(1011.1, tk(10.5, "snapshot", markPrice="110", indexPrice="100"))]
+    second += [(1000 + i + lag, tk(i, markPrice=str(100 + i))) for i in range(11, 21)]
+    a = TimedWS(first, end=1041, name="A")
+    b = TimedWS(second, end=1020.9, name="B")
+    marks = []
+    def handle(p, recv_ms, nbytes, st, _c=c):
+        _c._handle_ticker(p, recv_ms, nbytes, st)
+        marks.append(_c._tickers["BTCUSDT"]["markPrice"])
+    run(c, [a, b], handle, stream="mark_price", on_open=lambda: hooks.append("open"),
+        on_close=c._mark_reset)
+    seq = [float(m) for m in marks]
+    check(f"lag {lag:+}: mark never goes back", all(x <= y for x, y in zip(seq, seq[1:])), True)
+    check(f"lag {lag:+}: ends on the last mark", seq[-1], 120.0)
+
+print("== Bybit trades and liquidations: keys")
+c, _ = by_make()
+check("trade batch keyed by its trade ids",
+      c._rotation_key("agg_trade", {"topic": "publicTrade.BTCUSDT", "data": [{"i": "x"}, {"i": "y"}]}),
+      ("publicTrade.BTCUSDT", ("x", "y")))
+check("tickers left to the handler", c._rotation_key("mark_price", {"topic": "tickers.BTCUSDT", "data": {}}), None)
+check("depth left to the book", c._rotation_key("depth", by_book_msg("delta", 5)), None)
+
+print()
+print("ALL PASSED" if not fails else f"FAILURES: {fails}")
+raise SystemExit(1 if fails else 0)
