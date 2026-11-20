@@ -193,8 +193,11 @@ for name, lag in (("second connection behind the first", 0.6),
           ["opening a second connection before the venue's limit", "second connection open",
            "switched to the second connection"])
     if lag > 0:     # switch at 1014: the second one has sent 12 and 13
-        check("the switch says what became of the buffer", details(c)[2],
-              "switched to the second connection: 2 buffered: 2 duplicates by key")
+        # (and on Python <= 3.11 maybe 14 too: wait_for() can drop the cancel
+        # as recv() returns, and the reader buffers it before it stops)
+        check("the switch says what became of the buffer", details(c)[2] in (
+              "switched to the second connection: 2 buffered: 2 duplicates by key",
+              "switched to the second connection: 3 buffered: 3 duplicates by key"), True)
     check("the switch closes the first connection",
           [r["detail"] for r in c.sink.events("close")], ["rotated: the first connection"])
     check("catch-up over once the second connection ends", c._catchup, set())

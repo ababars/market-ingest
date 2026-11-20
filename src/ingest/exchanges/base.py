@@ -74,7 +74,7 @@ class _Rotation:
     keys (Collector._rotation_key) of what the current connection handled
     meanwhile: at the switch the buffer is handled in order, skipping those,
     so every message is handled once and in the order of its own stream."""
-    __slots__ = ("task", "cm", "ws", "opened", "failed", "buffer", "seen")
+    __slots__ = ("task", "cm", "ws", "opened", "failed", "buffer", "seen", "stop")
 
     def __init__(self) -> None:
         self.task: asyncio.Task | None = None
@@ -84,6 +84,10 @@ class _Rotation:
         self.failed: BaseException | None = None
         self.buffer: list[tuple[str | bytes, float]] = []   # (raw, recv_ms)
         self.seen: set = set()
+        # Set by _take_over before it cancels the reader. On Python <= 3.11
+        # wait_for() drops a cancel that comes just as recv() returns; the
+        # reader then stops on this flag, the message already buffered.
+        self.stop = False
 
     @property
     def ready(self) -> bool:
@@ -540,7 +544,7 @@ class Collector:
             for msg in subscribe or ():
                 await ws.send(msg)
             last_ping = time.monotonic()
-            while True:
+            while not rot.stop:
                 if app_ping and time.monotonic() - last_ping >= app_ping[0]:
                     await ws.send(app_ping[1])
                     last_ping = time.monotonic()
@@ -559,6 +563,7 @@ class Collector:
         read. None if it failed meanwhile. Cancelling a pending recv() loses
         nothing (websockets >= 14): the message stays for the next one."""
         assert rot.task is not None
+        rot.stop = True
         rot.task.cancel()
         await asyncio.wait([rot.task])
         return rot if rot.failed is None and rot.ws is not None else None
