@@ -122,7 +122,8 @@ def msgs(first, last, at, step=1.0, key="id"):
     return [(at + (i - first) * step, json.dumps({key: i})) for i in range(first, last + 1)]
 
 
-def run(c, plan, handle, stream="s", stop_after=1, subscribe=None, on_open=None, on_close=None):
+def run(c, plan, handle, stream="s", stop_after=1, subscribe=None, on_open=None, on_close=None,
+        app_ping=None):
     """Run c._ws_loop over `plan` (a TimedWS or exception per connect) until
     `stop_after` reconnect pauses. Returns the pauses and the connect URLs."""
     plan = list(plan)
@@ -145,7 +146,7 @@ def run(c, plan, handle, stream="s", stop_after=1, subscribe=None, on_open=None,
         asyncio.sleep = sleep
         try:
             await c._ws_loop(stream, "wss://x", handle, subscribe=subscribe,
-                             on_open=on_open, on_close=on_close)
+                             on_open=on_open, on_close=on_close, app_ping=app_ping)
         except asyncio.CancelledError:
             pass
         finally:
@@ -256,6 +257,87 @@ check("stall logged", len(c.sink.events("stall")), 1)
 check("the second took over", got, list(range(1, 21)))
 check("the first closed", a.closed, True)
 check("no reconnect for it", len(c.sink.events("reconnect")), 1)
+
+class CC(C):
+    """{"op": ...} is a control reply, not data."""
+    def _unwrap(self, payload):
+        return None if "op" in payload else payload
+
+print("== a stall hand-over to a buffer with nothing new: the second one is not stalled at once")
+clock.t = 1000.0
+c, got = CC({"stall_seconds": {"s": 1.5}}), []
+a = TimedWS(msgs(1, 11, 1001) + [(1012, QUIET), (1013, QUIET)], end=1100, name="A")
+# B has only control replies around the switch, then the data
+ctl = json.dumps({"op": "pong"})
+b = TimedWS([(1015.5, ctl), (1015.7, ctl), (1015.9, ctl)] + msgs(12, 20, 1016),
+            end=1020.9, name="B")
+pauses, urls = run(c, [a, b], ids_handler(got))
+check("one stall, the first connection's", len(c.sink.events("stall")), 1)
+check("the second took over and stayed", got, list(range(1, 21)))
+check("no reconnect for it", len(c.sink.events("reconnect")), 1)
+
+
+class SlowSendWS(TimedWS):
+    """send() yields, as a real one does on a busy socket: long enough
+    here for the first connection to drop mid-way through the subscribe."""
+    async def send(self, m):
+        self.sent.append(m)
+        for _ in range(3):
+            await real_sleep(0)
+
+print("== the first connection ends while the second is still subscribing: no half-subscribed hand-over")
+clock.t = 1000.0
+c, got = C(), []
+subs = ["sub1", "sub2", "sub3"]
+a = TimedWS(msgs(1, 11, 1001), end=1011, name="A")
+b = SlowSendWS(msgs(12, 20, 1012), end=1020.9, name="B")
+n = TimedWS(msgs(13, 15, 1013), end=1016, name="N")
+pauses, urls = run(c, [a, b, n], ids_handler(got), subscribe=subs, stop_after=2)
+check("dropped mid-subscribe, as the test means", 0 < len(b.sent) < len(subs), True)
+check("no switch to the half-subscribed one",
+      [d for d in details(c) if d.startswith("switched")], [])
+check("an ordinary reconnect, fully subscribed", (len(c.sink.events("start")), n.sent), (2, subs))
+
+
+class PingFailWS(TimedWS):
+    """Its app ping fails from `fail_at` on: the connection is gone."""
+    fail_at = INF
+    async def send(self, m):
+        if m == "ping" and clock.t >= self.fail_at:
+            live.discard(self)
+            raise ConnectionResetError(f"{self.name} gone on ping")
+        self.sent.append(m)
+
+print("== the first connection fails on its app ping during the overlap: the second takes over")
+clock.t = 1000.0
+c, got = C(), []
+a = PingFailWS(msgs(1, 30, 1001), end=1041, name="A")
+a.fail_at = 1012.5
+b = TimedWS(msgs(12, 20, 1012), end=1020.9, name="B")
+pauses, urls = run(c, [a, b], ids_handler(got), app_ping=(1.0, "ping"))
+check("nothing lost or doubled", got, list(range(1, 21)))
+check("the early hand-over is logged", any(d.startswith("first connection ended during the overlap")
+                                           for d in details(c)), True)
+check("no reconnect for it", len(c.sink.events("reconnect")), 1)
+
+print("== after the switch nothing holds the rotation (its buffer, its keys)")
+import gc
+clock.t = 1000.0
+c, got, alive = C(), [], []
+a = TimedWS(msgs(1, 40, 1001), end=1041, name="A")
+b = TimedWS(msgs(12, 20, 1012), end=1020.9, name="B")
+def counting(p, recv_ms, nbytes, st):
+    got.append(p["id"])
+    st.observe(nbytes=nbytes, rows=1, lag_ms=0, symbol=None)
+    if p["id"] == 19:            # on B, past its catch-up at 1017
+        alive.append(rotations() - before)
+def rotations():
+    gc.collect()
+    return sum(isinstance(o, base._Rotation) for o in gc.get_objects())
+before = rotations()     # earlier tests may leave some behind
+pauses, urls = run(c, [a, b], counting)
+check("every id once", got, list(range(1, 21)))
+check("no rotation alive on the second connection", alive, [0])
 
 print("== cancelled during the overlap: the second connection is closed too")
 clock.t = 1000.0

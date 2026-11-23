@@ -280,6 +280,9 @@ class Collector:
                     cm, ws = rot.cm, rot.ws
                     started = opened = rot.opened
                     self._ws[stream] = ws
+                    # A hand-over on a stall: the silence was the first
+                    # connection's, and the buffer may hold nothing new.
+                    st.last_msg_monotonic = time.monotonic()
                     replayed = self._replay(rot, stream, st, handle)
                     skip = rot.seen
                     self._event(stream, "rotate", f"switched to the second connection: {replayed}")
@@ -298,9 +301,13 @@ class Collector:
                         on_open()
                     for msg in subscribe or ():
                         await ws.send(msg)
-                rotated = await self._consume(
+                consume = self._consume(
                     ws, stream, st, handle, started, app_ping, url=url, subscribe=subscribe,
                     skip=skip, skip_until=time.monotonic() + self.rotation_overlap_s)
+                # Not held here until the next rotation: _consume drops
+                # `skip` once the catch-up is over.
+                rot = skip = None
+                rotated = await consume
             except asyncio.CancelledError:
                 self._event(stream, "stop")
                 raise
@@ -412,9 +419,6 @@ class Collector:
                 if skip is not None and mono >= skip_until:
                     skip = None
                     self._catchup.discard(stream)
-                if app_ping and mono - last_ping >= app_ping[0]:
-                    await ws.send(app_ping[1])
-                    last_ping = time.monotonic()
                 if rot is None and mono > rotate_at:
                     if not url:
                         self._event(stream, "close", "scheduled rotation before the venue's limit")
@@ -443,6 +447,11 @@ class Collector:
                         rot = None
                         rotate_at = mono + self.rotation_retry_s
                 try:
+                    # After the switch check: a ping that fails on this
+                    # connection during the overlap hands over like a recv.
+                    if app_ping and mono - last_ping >= app_ping[0]:
+                        await ws.send(app_ping[1])
+                        last_ping = time.monotonic()
                     # A short wait while a rotation runs, so the switch is on time.
                     raw = await asyncio.wait_for(ws.recv(), timeout=1 if rot else 5)
                 except asyncio.TimeoutError:
@@ -538,11 +547,13 @@ class Collector:
         try:
             cm = self._connect(url)
             ws = await cm.__aenter__()
-            rot.cm, rot.ws = cm, ws
-            rot.opened = time.monotonic()
+            rot.cm, rot.ws = cm, ws     # for _abort_rotation to close
             self._event(stream, "rotate", "second connection open")
             for msg in subscribe or ():
                 await ws.send(msg)
+            # Ready only once fully subscribed: a hand-over mid-way would
+            # leave it on part of the topics.
+            rot.opened = time.monotonic()
             last_ping = time.monotonic()
             while not rot.stop:
                 if app_ping and time.monotonic() - last_ping >= app_ping[0]:
@@ -591,7 +602,9 @@ class Collector:
             parts.append(f"{n['unkeyed']} to the handler, which skips by sequence what it holds")
         if n["control"]:
             parts.append(f"{n['control']} control replies")
-        return f"{len(rot.buffer)} buffered" + (": " + ", ".join(parts) if parts else "")
+        total = len(rot.buffer)
+        rot.buffer.clear()
+        return f"{total} buffered" + (": " + ", ".join(parts) if parts else "")
 
     def _rotating(self, stream: str) -> bool:
         """True while `stream` has just switched connections and may still
