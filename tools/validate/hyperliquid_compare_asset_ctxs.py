@@ -7,16 +7,27 @@ in coins), oracle_px, mark_px, mid_px and more. The file for day D appears aroun
 is printed, and only that range is read from ClickHouse. It lists the main DEX
 only (no `dex:COIN` names), so HIP-3 symbols are not compared.
 
-Each archive minute is matched to our row that is the first one in that minute
-(argMin by event_time, i.e. closest to the minute start; we poll once a minute).
-Ratios are ours / archive:
+Each archive minute (a snapshot at :00) is matched to our row nearest to it,
+within 30 s. We poll once a minute, but the second of the minute is wherever
+the collector's schedule started, so it changes with every restart.
+Ratios are ours / archive, over every matched minute where the archive value is
+positive; a missing, zero or negative value of ours enters as a ratio of 0 or
+below, so it shows in p5 and the <=1 % share:
 - oi: our open_interest column (half of the archive's) x 2;
-- mark: mark_price; oracle: index_price; mid: extra.midPx;
+- mark: mark_price; oracle: index_price; mid: extra.midPx (a minute without our
+  mid is skipped: the book of a thin coin can be empty for a moment);
 - funding: share of minutes where |ours - archive| <= --funding-tol. It is a
-  prediction that moves every few seconds and our poll comes ~10 s after the
-  minute, so an exact match is not expected (hence the 1e-5 default).
-Also shown: archive minutes without a row of ours (our gaps) and our minutes
-without an archive row.
+  prediction that moves every few seconds and our poll is up to 30 s from the
+  archive's, so an exact match is not expected (hence the 1e-5 default).
+Also shown: archive minutes without a row of ours (our gaps), matched minutes
+missing oi, mark or oracle (partial), our minutes without an archive row, and
+coverage: the share of archive minutes with a complete row of ours.
+
+A coin is flagged (exit 1) when it has no rows of ours, a coin asked for by name
+is not in the archive, an oi, mark or oracle median is off by more than
+--max-off, coverage is below --min-coverage, or the funding match share is
+below --min-funding. With --all a coin without any rows of ours is only listed
+(the archive keeps delisted coins), unless no coin has rows of ours.
 
 Needs the `aws` CLI with credentials (or --file with an already downloaded
 .csv.lz4 / .csv) and the `lz4` package (pip install lz4) for .lz4 files.
@@ -44,6 +55,7 @@ BUCKET = "s3://hyperliquid-archive/asset_ctxs/{d}.csv.lz4"
 FOCUS = ["BTC", "ETH", "SOL", "XRP", "BNB", "DOGE", "ADA", "LINK", "AVAX", "SUI",
          "LTC", "TRX", "DOT", "NEAR", "APT", "ARB", "OP", "HYPE", "FIL", "INJ"]
 METRICS = ("oi", "mark", "oracle", "mid")
+REQUIRED = ("oi", "mark", "oracle")  # every listed main-DEX market has them
 
 
 def fetch(day: str, cache: Path) -> Path:
@@ -83,21 +95,27 @@ def load_archive(path: Path) -> dict[str, dict[int, dict]]:
 
 
 def load_ours(url: str, symbols: list[str] | None, t0: int, t1: int) -> dict[str, dict[int, dict]]:
-    """symbol -> {minute -> our first row in that minute}; symbols None = the main DEX."""
-    cond = (f"symbol IN ({', '.join(repr(s) for s in symbols)})" if symbols
+    """symbol -> {minute -> our row nearest to it, within 30 s}; symbols None = the main DEX."""
+    cond = (f"symbol IN ({', '.join(repr(s) for s in symbols)})" if symbols is not None
             else "position(symbol, ':') = 0")
     where = (f"exchange = 'hyperliquid' AND {cond} "
-             f"AND event_time >= {ts(t0)} AND event_time < {ts(t1)}")
+             f"AND event_time >= {ts(t0 - 30)} AND event_time < {ts(t1 + 30)}")
+    near = ("intDiv(toUnixTimestamp(event_time) + 30, 60) * 60 AS m, "
+            "abs(toUnixTimestamp64Milli(event_time) / 1000 - m) AS dist")
+    # Rows just outside [t0, t1) are read so that their minutes are matched
+    # right, then dropped by HAVING so they do not count as "no archive".
+    keep = f"HAVING m >= {t0} AND m < {t1}"
     rows = ch_query(url, f"""
-        SELECT symbol, toUnixTimestamp(toStartOfMinute(event_time)) AS m,
-               argMin(mark_price, event_time) AS mark, argMin(index_price, event_time) AS oracle,
-               argMin(funding_rate, event_time) AS funding,
-               argMin(JSONExtractFloat(extra, 'midPx'), event_time) AS mid
-        FROM market.mark_price WHERE {where} GROUP BY symbol, m""")
+        SELECT symbol, m, argMin(mark_price, dist) AS mark, argMin(index_price, dist) AS oracle,
+               argMin(funding_rate, dist) AS funding, argMin(mid_px, dist) AS mid
+        FROM (SELECT symbol, mark_price, index_price, funding_rate,
+                     JSONExtractFloat(extra, 'midPx') AS mid_px, {near}
+              FROM market.mark_price WHERE {where})
+        GROUP BY symbol, m {keep}""")
     oi = ch_query(url, f"""
-        SELECT symbol, toUnixTimestamp(toStartOfMinute(event_time)) AS m,
-               argMin(open_interest, event_time) AS oi
-        FROM market.open_interest WHERE {where} GROUP BY symbol, m""")
+        SELECT symbol, m, argMin(open_interest, dist) AS oi
+        FROM (SELECT symbol, open_interest, {near} FROM market.open_interest WHERE {where})
+        GROUP BY symbol, m {keep}""")
     out: dict[str, dict[int, dict]] = defaultdict(dict)
     for r in rows:
         out[r["symbol"]][int(r["m"])] = r
@@ -111,26 +129,31 @@ def load_ours(url: str, symbols: list[str] | None, t0: int, t1: int) -> dict[str
 
 def compare(arch: dict[int, dict], ours: dict[int, dict], tol: float) -> dict:
     ratios: dict[str, list[float]] = {m: [] for m in METRICS}
-    f_ok = f_bad = gaps = 0
+    f_ok = f_bad = gaps = partial = 0
     for t, a in arch.items():
         o = ours.get(t)
         if o is None:
             gaps += 1
             continue
-        pairs = {"oi": (float(o["oi"]) * 2 if "oi" in o else 0, float(a["open_interest"])),
-                 "mark": (float(o["mark"]) if "mark" in o else 0, float(a["mark_px"])),
-                 "oracle": (float(o["oracle"]) if "oracle" in o else 0, float(a["oracle_px"])),
-                 "mid": (float(o["mid"]) if "mid" in o else 0, float(a["mid_px"] or 0))}
+        num = lambda k: float(o.get(k) or 0)  # noqa: E731 - absent in one of the tables: 0
+        pairs = {"oi": (num("oi") * 2, a["open_interest"]), "mark": (num("mark"), a["mark_px"]),
+                 "oracle": (num("oracle"), a["oracle_px"]), "mid": (num("mid"), a["mid_px"])}
+        hole = False
         for m, (x, y) in pairs.items():
-            if x > 0 and y > 0:
-                ratios[m].append(x / y)
+            y = float(y or 0)
+            if y <= 0 or (m == "mid" and x <= 0):
+                continue
+            ratios[m].append(x / y)
+            hole |= x <= 0
+        partial += hole
         if "funding" in o:
             if abs(float(o["funding"]) - float(a["funding"])) <= tol:
                 f_ok += 1
             else:
                 f_bad += 1
-    return {"ratios": ratios, "f_ok": f_ok, "f_bad": f_bad, "gaps": gaps,
-            "extra": sum(t not in arch for t in ours)}
+    return {"ratios": ratios, "f_ok": f_ok, "f_bad": f_bad, "gaps": gaps, "partial": partial,
+            "extra": sum(t not in arch for t in ours),
+            "cover": 1 - (gaps + partial) / len(arch) if arch else 0.0}
 
 
 def main() -> None:
@@ -145,7 +168,11 @@ def main() -> None:
     p.add_argument("--funding-tol", type=float, default=1e-5,
                    help="funding counts as matching within this absolute difference (default 1e-5)")
     p.add_argument("--max-off", type=float, default=0.001,
-                   help="exit 1 if an oi or mark median is further from 1 than this (default 0.001)")
+                   help="exit 1 if an oi, mark or oracle median is further from 1 than this "
+                        "(default 0.001)")
+    p.add_argument("--min-coverage", type=float, default=0.99,
+                   help="exit 1 if the share of archive minutes with a complete row of ours "
+                        "is below this (default 0.99)")
     p.add_argument("--min-funding", type=float, default=0.8,
                    help="exit 1 if the funding match share is below this (default 0.8)")
     a = p.parse_args()
@@ -163,25 +190,35 @@ def main() -> None:
         print(f"\n== hyperliquid asset_ctxs {path.name}: {fmt_t(t0)} - {fmt_t(t1 - 60)} UTC, "
               f"{mins} minutes ({mins / 1440 * 100:.0f}% of a day), {len(arch)} coins")
         coins = sorted(arch) if a.all else [c for c in a.symbols if c in arch]
-        for c in a.symbols if not a.all else []:
-            if c not in arch:
-                print(f"{c}: not in the archive")
+        absent = [] if a.all else [c for c in a.symbols if c not in arch]
+        for c in absent:
+            print(f"{c}: not in the archive (a typo, or not listed that day)")
+        if not coins:
+            print("nothing compared: none of the coins asked for is in the archive")
+            bad += 1
+            continue
         ours = load_ours(url, None if a.all else coins, t0, t1)
         res = {c: compare(arch[c], ours.get(c, {}), a.funding_tol) for c in coins}
 
-        flagged = []
+        flagged = list(absent)
         missing = [c for c, r in res.items() if r["gaps"] == len(arch[c])]
         for c, r in res.items():
             if c in missing:
+                # With --all the archive brings delisted coins we never collected;
+                # a coin asked for by name must have rows of ours.
+                if not a.all:
+                    flagged.append(c)
                 continue
             fn = r["f_ok"] + r["f_bad"]
-            off = [m for m in ("oi", "mark") if r["ratios"][m]
+            # An empty ratio list means the archive itself had no positive value
+            # (e.g. OI 0 all day): ours missing would have entered as 0.
+            off = [m for m in REQUIRED if r["ratios"][m]
                    and abs(summary(r["ratios"][m])["median"] - 1) > a.max_off]
-            no_data = not r["ratios"]["oi"] or not r["ratios"]["mark"]
             low_f = fn and r["f_ok"] / fn < a.min_funding
-            if off or no_data or low_f:
+            if off or r["cover"] < a.min_coverage or low_f:
                 flagged.append(c)
-        bad += bool(flagged)
+        none_ours = len(missing) == len(res)
+        bad += bool(flagged) or none_ours
 
         print("ours / archive (matched minutes)")
         print(f"{'coin':10} {'metric':6} {HEADER}")
@@ -193,24 +230,37 @@ def main() -> None:
             for c, r in res.items():
                 for m in METRICS:
                     print(f"{c:10} {m:6} {fmt(summary(r['ratios'][m]))}")
-        print(f"\n{'coin':10} {'funding ok':>10} {'differ':>7} {'our gaps':>9} {'no archive':>11}")
+        print(f"\n{'coin':10} {'funding ok':>10} {'differ':>7} {'our gaps':>9} {'partial':>8} "
+              f"{'no archive':>11} {'coverage':>9}")
+
+        def line(name: str, r: dict, n: int) -> None:
+            fn = r["f_ok"] + r["f_bad"]
+            share = f"{r['f_ok'] / fn * 100:9.1f}%" if fn else f"{'-':>10}"
+            cover = 1 - (r["gaps"] + r["partial"]) / n if n else 0.0
+            print(f"{name:10} {share} {r['f_bad']:7} {r['gaps']:9} {r['partial']:8} "
+                  f"{r['extra']:11} {cover * 100:8.2f}%")
+
         if a.all:
-            tot = {k: sum(r[k] for r in res.values()) for k in ("f_ok", "f_bad", "gaps", "extra")}
-            fn = tot["f_ok"] + tot["f_bad"]
-            share = f"{tot['f_ok'] / fn * 100:9.1f}%" if fn else f"{'-':>10}"
-            print(f"{'all':10} {share} {tot['f_bad']:7} {tot['gaps']:9} {tot['extra']:11}")
+            # delisted coins (no rows of ours) would only dilute the totals
+            live = [c for c in res if c not in missing]
+            tot = {k: sum(res[c][k] for c in live)
+                   for k in ("f_ok", "f_bad", "gaps", "partial", "extra")}
+            line("all", tot, sum(len(arch[c]) for c in live))
         else:
             for c, r in res.items():
-                fn = r["f_ok"] + r["f_bad"]
-                share = f"{r['f_ok'] / fn * 100:9.1f}%" if fn else f"{'-':>10}"
-                print(f"{c:10} {share} {r['f_bad']:7} {r['gaps']:9} {r['extra']:11}")
-        if missing:
-            print(f"no rows of ours at all ({len(missing)}; delisted or not collected): "
-                  + ", ".join(missing))
+                line(c, r, len(arch[c]))
+        if none_ours:
+            print("no rows of ours for any coin in this range: check --ch and the date")
+        elif missing:
+            print(f"no rows of ours at all ({len(missing)}"
+                  + ("; delisted or not collected" if a.all else "") + "): " + ", ".join(missing))
         print("flagged: " + (", ".join(flagged) if flagged else "none")
-              + f"  (oi/mark median off by > {a.max_off}, no data, or funding match < {a.min_funding:.0%})")
-    print("\nour gaps: archive minutes without a row of ours; no archive: our minutes the "
-          "archive lacks. HIP-3 (dex:COIN) is not in the archive.")
+              + f"  (not in the archive, no rows of ours, oi/mark/oracle median off by"
+              f" > {a.max_off}, coverage < {a.min_coverage:.0%}, or funding match"
+              f" < {a.min_funding:.0%})")
+    print("\nour gaps: archive minutes without a row of ours; partial: matched minutes missing "
+          "oi, mark or oracle; no archive: our minutes the archive lacks. HIP-3 (dex:COIN) "
+          "is not in the archive.")
     sys.exit(1 if bad else 0)
 
 
