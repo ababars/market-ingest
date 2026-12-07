@@ -75,6 +75,7 @@ def subscribe_messages(stream: str, topics: list[str], op: str = "subscribe") ->
 class BybitLinear(Collector):
     EXCHANGE = EXCHANGE
     WS_STREAMS = ("mark_price", "agg_trade", "force_order")
+    SUBSCRIBE_REPLIES = True     # one per subscribe message, success or not
 
     def __init__(self, cfg: dict, sink, *, focus: list[str], sd: Statsd) -> None:
         super().__init__(cfg, sink, focus=focus, sd=sd)
@@ -88,6 +89,7 @@ class BybitLinear(Collector):
         # changed, so every value is read from the merged state.
         self._tickers: dict[str, dict] = {}
         self._ticker_ts: dict[str, float] = {}   # exchange time of the last message
+        self._ticker_order: dict[str, tuple[float, int]] = {}   # (ts, cs) of it
 
         dcfg = cfg.get("depth", {})
         syms = dcfg.get("symbols", "focus")
@@ -116,6 +118,11 @@ class BybitLinear(Collector):
                 log.error("%s %s", stream, detail)
             return None
         return payload
+
+    def _subscribe_reply(self, msg) -> str | None:
+        if not isinstance(msg, dict) or msg.get("op") != "subscribe":
+            return None
+        return "" if msg.get("success", True) else str(msg.get("ret_msg") or "no reason given")
 
     def _rotation_key(self, stream: str, payload):
         """Message identity across the two connections of a rotation; Bybit
@@ -187,11 +194,15 @@ class BybitLinear(Collector):
         if not sym:
             return
         ts = float(payload.get("ts") or recv_ms)
-        if self._rotating("mark_price") and ts <= self._ticker_ts.get(sym, float("-inf")):
+        # cs (cross sequence) grows with every ticker message of a symbol, and
+        # tells apart two messages stamped in the same millisecond.
+        order = (ts, int(payload.get("cs") or 0))
+        if self._rotating("mark_price") and order <= self._ticker_order.get(sym, (float("-inf"), 0)):
             # A rotation's second connection, behind the state the first one
             # left: its opening snapshot, or a delta already merged. Every
             # field is an absolute value, so what is newer merges correctly.
             return
+        self._ticker_order[sym] = order
         if payload.get("type") == "snapshot" or sym not in self._tickers:
             self._tickers[sym] = dict(d)
         else:
@@ -215,6 +226,7 @@ class BybitLinear(Collector):
         snapshot per symbol."""
         self._tickers.clear()
         self._ticker_ts.clear()
+        self._ticker_order.clear()
 
     async def _mark_loop(self) -> None:
         while True:

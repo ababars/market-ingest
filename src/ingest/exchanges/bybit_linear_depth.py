@@ -56,13 +56,22 @@ class BybitBook:
         buffered while the first one fed this book. `u` is the same on every
         connection, and a snapshot equals the book at its `u` (checked live,
         Nov 2026), so what is not past the book's `u` is already in it and is
-        skipped - the second connection's opening snapshot included. Outside
-        a replay a snapshot always replaces the book: Bybit sends one with
-        u = 1 after a restart."""
+        skipped - the second connection's opening snapshot included. A
+        snapshot with u = 1 is the exception: Bybit has restarted its service
+        and numbers anew, and it replaces the book. `u` cannot order messages
+        across such a restart, so a replayed message older by matching-engine
+        time (cts) than what the book holds is skipped too: the first
+        connection may be past the restart while the second one still sends
+        what came before it. Outside a replay every snapshot replaces the book."""
         d = msg.get("data") or {}
         u = int(d.get("u", 0))
-        if replay and self.state == LIVE and u <= self.book.last_update_id:
-            return None
+        event_ms = float(msg.get("cts") or msg.get("ts") or 0)
+        if replay and self.state == LIVE:
+            if event_ms and event_ms < self.last_event_ms:
+                return None
+            restart = u == 1 and msg.get("type") == "snapshot"
+            if not restart and u <= self.book.last_update_id:
+                return None
         if msg.get("type") == "snapshot":
             self.book.load_snapshot(d.get("b", []), d.get("a", []), u,
                                     depth_limit=self.levels)
@@ -81,7 +90,7 @@ class BybitBook:
             self.seq_first = int(d.get("seq", 0))
         self.seq_last = int(d.get("seq", 0))
         self.n_updates += 1
-        self.last_event_ms = float(msg.get("cts") or msg.get("ts") or 0)
+        self.last_event_ms = event_ms
         self.last_applied_mono = mono
         return None
 

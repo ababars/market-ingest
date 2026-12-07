@@ -153,6 +153,25 @@ class BinanceUM(Collector):
                 return first.get("E"), first.get("s")
         return None
 
+    def _rotation_mark(self, stream: str, payload, head: dict) -> None:
+        """Depth: per symbol, the update id the second connection's first
+        event follows."""
+        if stream != "depth":
+            super()._rotation_mark(stream, payload, head)
+        elif isinstance(payload, dict) and "pu" in payload:
+            head.setdefault(payload.get("s"), int(payload["pu"]))
+
+    def _rotation_met(self, stream: str, rot) -> bool:
+        """Depth: no live book is left with a hole before the second
+        connection's first event."""
+        if stream != "depth":
+            return super()._rotation_met(stream, rot)
+        for symbol, prev_id in rot.head.items():
+            sync = self.depth.get(symbol)
+            if sync is not None and sync.live and prev_id > sync.book.last_update_id:
+                return False
+        return True
+
     # -------------------------------------------------------------- handlers
 
     @staticmethod
@@ -205,9 +224,13 @@ class BinanceUM(Collector):
                 # minute closes. 935 symbols x 1/s would be 65M rows a day,
                 # and none of the factors downstream need that resolution.
                 row["sampled"] = 1
-                self._pending_mark[sym] = row
+                prev = self._pending_mark.get(sym)
+                if prev is None or row["event_time"] >= prev["event_time"]:
+                    self._pending_mark[sym] = row
 
-        if minute != self._pending_minute:
+        # Only forward: a message received in an earlier minute (a rotation's
+        # buffer, replayed late) must not close the minute twice.
+        if minute > self._pending_minute:
             for row in self._pending_mark.values():
                 self.sink.write("market.mark_price", row)
             self._pending_mark.clear()
@@ -232,6 +255,16 @@ class BinanceUM(Collector):
         # must leave its id missing, so that the next one makes it a gap and
         # the backfill fetches it.
         row = self._trade_row(sym, payload, ev, recv_ms)
+
+        if self._rotating("agg_trade"):
+            # A second connection that opened further behind than the keys
+            # reach: an id at or below the last one, outside a known gap, has
+            # been written already.
+            last = self.seq.last(sym)
+            if (last is not None and agg_id <= last
+                    and not any(g.first <= agg_id <= g.last for g in self._gap_log.get(sym, ()))):
+                st.observe(nbytes=nbytes, rows=0, lag_ms=None, symbol=sym)
+                return
 
         missing, spans_reconnect = self.seq.check(sym, agg_id)
         if missing:

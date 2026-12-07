@@ -258,23 +258,141 @@ check("the second took over", got, list(range(1, 21)))
 check("the first closed", a.closed, True)
 check("no reconnect for it", len(c.sink.events("reconnect")), 1)
 
-class CC(C):
-    """{"op": ...} is a control reply, not data."""
-    def _unwrap(self, payload):
-        return None if "op" in payload else payload
-
 print("== a stall hand-over to a buffer with nothing new: the second one is not stalled at once")
 clock.t = 1000.0
-c, got = CC({"stall_seconds": {"s": 1.5}}), []
-a = TimedWS(msgs(1, 11, 1001) + [(1012, QUIET), (1013, QUIET)], end=1100, name="A")
-# B has only control replies around the switch, then the data
-ctl = json.dumps({"op": "pong"})
-b = TimedWS([(1015.5, ctl), (1015.7, ctl), (1015.9, ctl)] + msgs(12, 20, 1016),
-            end=1020.9, name="B")
+c, got = C({"stall_seconds": {"s": 1.5}}), []
+a = TimedWS(msgs(1, 12, 1001) + [(1013, QUIET), (1014, QUIET)], end=1100, name="A")
+# B repeats id 12, which A handled, and has nothing new until after the switch
+b = TimedWS(msgs(12, 12, 1012.1) + msgs(13, 20, 1015), end=1022.9, name="B")
 pauses, urls = run(c, [a, b], ids_handler(got))
 check("one stall, the first connection's", len(c.sink.events("stall")), 1)
 check("the second took over and stayed", got, list(range(1, 21)))
 check("no reconnect for it", len(c.sink.events("reconnect")), 1)
+
+
+def switches(sink):
+    return [r["detail"] for r in sink.events("rotate") if r["detail"].startswith("switched")]
+
+print("== a second connection that sends nothing: stay on the first")
+clock.t = 1000.0
+c, got = C(), []
+a = TimedWS(msgs(1, 90, 1001), end=1091, name="A")
+b = TimedWS([], name="B")
+pauses, urls = run(c, [a, b], ids_handler(got))
+check("no switch", switches(c.sink), [])
+check("everything the first one sent", got, list(range(1, 91)))
+check("given up 60 s past the overlap", details(c)[2],
+      "second connection not confirmed in 63s: no data on it; staying on the first, next try in 5s")
+check("the silent one is closed", b.closed, True)
+
+print("== a silent second connection on a sparse stream takes over: silence is normal there")
+clock.t = 1000.0
+c, got = C(), []
+a = TimedWS(msgs(1, 40, 1001), end=1041, name="A")
+b = TimedWS([], end=1020, name="B")
+run(c, [a, b], ids_handler(got), stream="force_order")
+check("switched after the overlap", switches(c.sink), ["switched to the second connection: 0 buffered"])
+
+print("== the first connection ends while the second is silent: an ordinary reconnect")
+clock.t = 1000.0
+c, got, hooks = C(), [], []
+a = TimedWS(msgs(1, 12, 1001), end=1012.5, name="A")
+b = TimedWS([], name="B")
+n = TimedWS(msgs(14, 16, 1014), end=1017, name="N")
+run(c, [a, b, n], ids_handler(got), on_open=lambda: hooks.append("open"),
+    on_close=lambda: hooks.append("close"), stop_after=2)
+check("no switch to the silent one", switches(c.sink), [])
+check("reconnected, state reset by the hooks", hooks, ["open", "close", "open", "close"])
+
+
+class Limited(Exception):
+    response = types.SimpleNamespace(status_code=429, headers={"Retry-After": "600"})
+
+print("== a handshake refused with a limit status: Retry-After holds for the rotation too")
+clock.t = 1000.0
+c, got = C(), []
+a = TimedWS(msgs(1, 40, 1001), end=1041, name="A")
+pauses, urls = run(c, [a, Limited("HTTP 429")], ids_handler(got))
+check("logged as a rate limit", [r["detail"] for r in c.sink.events("rate_limit")],
+      ["handshake HTTP 429, next attempt in 600s or later"])
+check("no second try inside Retry-After", len(urls), 2)
+check("the retry says how long", details(c)[1].endswith("next try in 599s"), True)
+check("the reconnect after the first drops waits it out too", pauses, [570.0])
+
+class IdleWS:
+    """Open, and never sends anything."""
+    def __init__(self): self.sent, self.closed = [], False
+    def next_t(self): return INF
+    async def recv(self): await asyncio.Event().wait()
+    async def send(self, m): self.sent.append(m)
+
+class SlowConnect(FakeConnect):
+    """A handshake that takes a few turns of the event loop."""
+    async def __aenter__(self):
+        for _ in range(3):
+            await real_sleep(0)
+        return await super().__aenter__()
+
+print("== a rotation given up, while connecting or once open: no connection, no task left")
+for name, turns in (("while connecting", 1), ("once open", 10)):
+    async def abort_after(turns=turns):
+        live.clear()
+        c, w = C(), IdleWS()
+        base.websockets.connect = lambda url, **kw: SlowConnect(w)
+        rot = c._start_rotation("s", "wss://x", None, None)
+        held = rot.task in c._bg
+        for _ in range(turns):
+            await real_sleep(0)
+        opened = w in live
+        c._abort_rotation(rot, "s")
+        for _ in range(10):
+            await real_sleep(0)
+        return held, opened, rot.stop, w in live, rot.task.done(), rot.task in c._bg
+    check(f"{name}: task held until done, then closed and released",
+          asyncio.run(abort_after()), (True, name == "once open", True, False, True, False))
+
+print("== a handshake ban seen on another stream holds this stream's rotation too")
+clock.t = 1000.0
+c, got = C(), []
+c._handshake_hold = 1020.0          # as if another stream had been refused
+a = TimedWS(msgs(1, 40, 1001), end=1041, name="A")
+b = TimedWS(msgs(20, 30, 1020), end=1030.9, name="B")
+run(c, [a, b], ids_handler(got))
+check("second connection opened only once the ban is over", b.opened_at, 1021.0)
+check("every id once", got, list(range(1, 31)))
+
+print("== a second connection that opens behind the first: no duplicate, no wait")
+clock.t = 1000.0
+c, got = C(), []
+# 50 messages a second, so its first 50 ids all came on A before the rotation
+a = TimedWS(msgs(1, 2000, 1001, step=0.02), end=1041, name="A")
+lag = 2.5
+first_b = round((1011.1 - lag - 1001) / 0.02) + 1
+b = TimedWS([(t + lag, m) for t, m in msgs(first_b, 2000, 1011.1 - lag, step=0.02)], end=1022, name="B")
+run(c, [a, b], ids_handler(got))
+check("switched at the end of the overlap", [d.split(":")[0] for d in switches(c.sink)],
+      ["switched to the second connection"])
+check("every id once, in order", got, list(range(1, got[-1] + 1)))
+check("nothing given up", [d for d in details(c) if "not confirmed" in d], [])
+
+print("== the switch fails between the replay and the read: no catch-up left behind")
+clock.t = 1000.0
+c, rotating = C(), []
+real_event = c._event
+def failing_event(stream, event, detail=""):
+    if event == "rotate" and detail.startswith("switched"):
+        raise RuntimeError("sink broken")
+    real_event(stream, event, detail)
+c._event = failing_event
+a = TimedWS(msgs(1, 40, 1001), end=1041, name="A")
+b = TimedWS(msgs(12, 20, 1012), end=1100, name="B")
+n = TimedWS(msgs(21, 25, 1021), end=1026, name="N")
+def note(p, recv_ms, nbytes, st):
+    if p["id"] >= 21:
+        rotating.append(c._rotating("s"))
+    st.observe(nbytes=nbytes, rows=1, lag_ms=0, symbol=None)
+run(c, [a, b, n], note, stop_after=2)
+check("the next connection is not in catch-up", rotating, [False] * 5)
 
 
 class SlowSendWS(TimedWS):
@@ -553,6 +671,162 @@ check("trade batch keyed by its trade ids",
       ("publicTrade.BTCUSDT", ("x", "y")))
 check("tickers left to the handler", c._rotation_key("mark_price", {"topic": "tickers.BTCUSDT", "data": {}}), None)
 check("depth left to the book", c._rotation_key("depth", by_book_msg("delta", 5)), None)
+
+print("== Bybit: the second connection takes over only with every subscription accepted")
+def by_trade(i):
+    return json.dumps({"topic": "publicTrade.BTCUSDT", "type": "snapshot", "ts": 1_789_029_900_000 + i,
+                       "data": [{"T": 1_789_029_900_000 + i, "s": "BTCUSDT", "S": "Buy", "v": "1",
+                                 "p": "100", "i": f"uuid-{i}", "seq": 7000 + i}]})
+def by_reply(ok):
+    return json.dumps({"success": ok, "ret_msg": "" if ok else "handler not found",
+                       "op": "subscribe", "req_id": "agg_trade"})
+for name, replies, want in (
+        ("refused", [True, False], "second connection failed: RuntimeError: subscribe refused: "
+                                   "handler not found; staying on the first"),
+        ("one reply missing", [True], "second connection not confirmed in 63s: 1 of 2 "
+                                      "subscriptions accepted; staying on the first"),
+        ("both accepted", [True, True], "")):
+    clock.t = 1000.0
+    c, sink = by_make()
+    a = TimedWS([(1000 + i, by_trade(i)) for i in range(1, 91)], end=1091, name="A")
+    b = TimedWS([(1011.05 + k / 100, by_reply(ok)) for k, ok in enumerate(replies)]
+                + [(1000 + i, by_trade(i)) for i in range(12, 91)], end=1091.5, name="B")
+    run(c, [a, b], c._handle_trade, stream="agg_trade", subscribe=["s1", "s2"])
+    got = [r["trade_id"] for r in sink.of("market.trades")]
+    check(f"{name}: every trade once", got, [f"uuid-{i}" for i in range(1, 91)])
+    check(f"{name}: switched only if accepted", len(switches(sink)), 0 if want else 1)
+    if want:
+        check(f"{name}: the event says why",
+              any(r["detail"].startswith(want) for r in sink.events("rotate")), True)
+
+print("== Bybit depth: a u = 1 restart snapshot replaces the book during the catch-up too")
+OLD = ([["99.0", "1"]], [["101.0", "1"]])
+NEW = ([["98.0", "7"]], [["102.0", "7"]])
+def by_epoch_msg(kind, u, t, book=None):
+    """An orderbook message whose matching-engine time is virtual time t: it
+    goes on growing across a restart, as Bybit's cts does, while u starts over."""
+    m = by_book_msg(kind, u, book)
+    m["cts"] = m["ts"] = 1_789_029_900_000 + int(t * 1000)
+    return m
+for name, at in (("after the switch", 15), ("in the buffer", 12)):
+    clock.t = 1000.0
+    c, sink = by_make()
+    sync = c.depth["BTCUSDT"]
+    def delta(u, t):
+        m = by_epoch_msg("delta", u, t)
+        m["data"] = {"s": "BTCUSDT", "b": [], "a": [], "u": u, "seq": 1}
+        return m
+    def feed(first, lag):
+        """Updates 100 + t, restarting from a snapshot with u = 1 at t = at."""
+        return [(1000 + t + lag, json.dumps(
+            delta(100 + t, t) if t < at else
+            by_epoch_msg("snapshot", 1, t, NEW) if t == at else delta(1 + t - at, t)))
+                for t in range(first, 22)]
+    a = TimedWS([(1000.5, json.dumps(by_epoch_msg("snapshot", 100, 0.5, OLD)))] + feed(1, 0),
+                end=1041, name="A")
+    b = TimedWS([(1011.1, json.dumps(by_epoch_msg("snapshot", 110, 10, OLD)))] + feed(11, 0.2),
+                end=1022, name="B")
+    run(c, [a, b], c._handle_depth, stream="depth", on_open=c._depth_on_open)
+    check(f"{name}: no resync", [r["detail"] for r in sink.events("resync")], [])
+    check(f"{name}: the restarted book", (sync.book.last_update_id, sorted(sync.book.bids)),
+          (22 - at, [98.0]))
+
+print("== Bybit depth: the first connection past a restart, the second not yet: no step back")
+for lag in (0.5, 2.5):       # B's restart snapshot before / after the switch at 1014
+    clock.t = 1000.0
+    c, sink = by_make()
+    sync = c.depth["BTCUSDT"]
+    def feed(first, lag, at=12):
+        out = []
+        for t in range(first, 22):
+            if t < at:
+                m = by_epoch_msg("delta", 100 + t, t)
+            elif t == at:
+                m = by_epoch_msg("snapshot", 1, t, NEW)
+            else:
+                m = {**by_epoch_msg("delta", 1 + t - at, t), }
+                m["data"] = {"s": "BTCUSDT", "b": [], "a": [], "u": 1 + t - at, "seq": 1}
+            out.append((1000 + t + lag, json.dumps(m)))
+        return out
+    a = TimedWS([(1000.5, json.dumps(by_epoch_msg("snapshot", 100, 0.5, OLD)))] + feed(1, 0),
+                end=1041, name="A")
+    b = TimedWS([(1011.1, json.dumps(by_epoch_msg("snapshot", 110, 10, OLD)))] + feed(11, lag),
+                end=1024.9, name="B")
+    times, bids = [], []
+    def handle(p, *rest, _c=c, _s=sync):
+        _c._handle_depth(p, *rest)
+        times.append(_s.last_event_ms)
+        bids.append(sorted(_s.book.bids))
+    run(c, [a, b], handle, stream="depth", on_open=c._depth_on_open)
+    after = bids[next(i for i, t in enumerate(times) if t >= 1_789_029_900_000 + 12_000):]
+    check(f"lag {lag}: the book never goes back in time", all(x <= y for x, y in zip(times, times[1:])), True)
+    check(f"lag {lag}: never the old book after the restart", all(b == [98.0] for b in after), True)
+    check(f"lag {lag}: no resync", [r["detail"] for r in sink.events("resync")], [])
+    check(f"lag {lag}: on the restarted sequence", sync.book.last_update_id, 22 - 12)
+
+print("== Bybit tickers: two messages in the same millisecond, told apart by cs")
+c, sink = by_make()
+st = c._stat("mark_price")
+tick = lambda cs, mark, kind="delta": {"topic": "tickers.BTCUSDT", "type": kind, "ts": 1_789_029_900_000,
+                                       "cs": cs, "data": {"symbol": "BTCUSDT", "markPrice": mark}}
+c._handle_ticker(tick(10, "100", "snapshot"), 0, 1, st)
+c._catchup.add("mark_price")
+c._handle_ticker(tick(10, "99"), 0, 1, st)       # the second connection's copy
+c._handle_ticker(tick(11, "101"), 0, 1, st)      # newer, same millisecond
+check("the copy skipped, the newer one merged", c._tickers["BTCUSDT"]["markPrice"], "101")
+
+print("== Binance mark price: a message from an earlier minute does not close a minute again")
+c, sink = bn_make()
+st = c._stat("mark_price")
+mk = lambda sym, e: [{"e": "markPriceUpdate", "E": e, "s": sym, "p": "1", "i": "1", "P": "1",
+                      "r": "0", "T": e + 1000}]
+base_ms = 60_000 * 29_816_000
+for minute, sec in ((0, 10), (1, 5), (0, 59), (1, 6)):
+    t_ms = base_ms + minute * 60_000 + sec * 1000
+    c._handle_mark(mk("ZZZUSDT", t_ms), t_ms, 1, st)
+check("one minute closed, once", len([r for r in sink.of("market.mark_price") if r["sampled"]]), 1)
+check("the older message does not replace the newer one waiting",
+      c._pending_mark["ZZZUSDT"]["event_time"], health.ch_ts(base_ms + 66_000))
+
+print("== Binance trades: a second connection further behind than its keys reach")
+clock.t = 1000.0
+c, sink = bn_make()
+c.rotation_overlap_s = 3
+trade = lambda a_id: json.dumps({"stream": "btcusdt@aggTrade", "data": {
+    "e": "aggTrade", "E": 1_789_029_900_000 + a_id, "s": "BTCUSDT", "a": a_id, "p": "100",
+    "q": "1", "f": a_id, "l": a_id, "T": 1_789_029_900_000 + a_id, "m": False}})
+a = TimedWS([(1000 + i, trade(500 + i)) for i in range(1, 41)], end=1041, name="A")
+# B opens at 1011 with trades A had at 1005 (before the keys were kept), 1.8 s behind
+b = TimedWS([(1011.05 + k * 0.05, trade(505 + k)) for k in range(5)]
+            + [(1000 + i + 1.8, trade(500 + i)) for i in range(10, 21)], end=1021.9, name="B")
+run(c, [a, b], c._handle_agg, stream="agg_trade")
+check("every trade once", [r["agg_id"] for r in sink.of("market.trades")], list(range(501, 521)))
+check("no sequence gap", sink.of("ops.sequence_gaps"), [])
+
+print("== the first connection further behind than the overlap: wait for it, lose nothing")
+clock.t = 1000.0
+c, sink = bn_make()
+sync = c.depth["BTCUSDT"]
+sync.on_snapshot({"lastUpdateId": 101, "bids": [["99.0", "1"]], "asks": [["101.0", "1"]]})
+c._depth_open = True
+a = TimedWS(bn_stream(101, 140, 1001, 5.0), end=1041, name="A")
+b = TimedWS(bn_stream(112, 125, 1012), end=1025.9, name="B")
+run(c, [a, b], c._handle_depth, stream="depth")
+check("Binance depth: switched, no resync",
+      (len(switches(sink)), [r["detail"] for r in sink.events("resync")]), (1, []))
+check("Binance depth: book on the last update id", sync.book.last_update_id, 125)
+
+clock.t = 1000.0
+c, sink = bn_make()
+trade = lambda a_id: json.dumps({"stream": "btcusdt@aggTrade", "data": {
+    "e": "aggTrade", "E": 1_789_029_900_000 + a_id, "s": "BTCUSDT", "a": a_id, "p": "100",
+    "q": "1", "f": a_id, "l": a_id, "T": 1_789_029_900_000 + a_id, "m": False}})
+a = TimedWS([(1000 + i + 5.0, trade(500 + i)) for i in range(1, 41)], end=1041, name="A")
+b = TimedWS([(1000 + i, trade(500 + i)) for i in range(12, 21)], end=1020.9, name="B")
+run(c, [a, b], c._handle_agg, stream="agg_trade")
+check("Binance trades: every one", [r["agg_id"] for r in sink.of("market.trades")],
+      list(range(501, 521)))
+check("Binance trades: switched", len(switches(sink)), 1)
 
 print()
 print("ALL PASSED" if not fails else f"FAILURES: {fails}")
