@@ -2,10 +2,11 @@
 
 The archive (s3://hyperliquid-archive/asset_ctxs/YYYYMMDD.csv.lz4, requester-pays,
 us-east-1) has one row per coin per minute: funding, open_interest (both sides,
-in coins), oracle_px, mark_px, mid_px and more. The file for day D appears around
-10 UTC on D+1 and may cover only part of the day: the time range it does cover
-is printed, and only that range is read from ClickHouse. It lists the main DEX
-only (no `dex:COIN` names), so HIP-3 symbols are not compared.
+in coins), oracle_px, mark_px, mid_px and more. The file for day D is uploaded
+around 10 UTC, usually on D+1 but sometimes days later (D+4 seen in 11.2026),
+and may cover only part of the day: the time range it does cover is printed, and
+only that range is read from ClickHouse. It lists the main DEX only (no
+`dex:COIN` names), so HIP-3 symbols are not compared.
 
 Each archive minute (a snapshot at :00) is matched to our row nearest to it,
 within 30 s. We poll once a minute, but the second of the minute is wherever
