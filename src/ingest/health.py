@@ -113,6 +113,10 @@ class SequenceTracker:
         self._last: dict[str, int] = {}
         self._reconnected: set[str] = set()
 
+    def last(self, symbol: str) -> int | None:
+        """The highest id seen for `symbol`, if any."""
+        return self._last.get(symbol)
+
     def check(self, symbol: str, seq: int) -> tuple[int, bool]:
         """Returns (missing, spans_reconnect)."""
         prev = self._last.get(symbol)
